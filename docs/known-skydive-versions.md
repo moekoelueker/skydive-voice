@@ -1,6 +1,6 @@
 # Known Skydive versions
 
-Draft for a pinned GitHub issue. Skydive ships inside the ChatGPT app for Mac and changes without notice. Skydive Voice reads answers from Skydive's overlay windows, so a Skydive update can change what it sees. Each Skydive Voice release records the Skydive version it was tested with (`SkydiveCompatibility.testedVersion`). When you run a different Skydive and its visible windows keep failing the overlay check, the menu shows "Skydive updated. Replies may not work until Skydive Voice updates."
+Skydive ships inside the ChatGPT app for Mac and changes without notice. Skydive Voice reads answers from Skydive's overlay windows, so a Skydive update can change what it sees. Each Skydive Voice release records the Skydive version it was tested with (`SkydiveCompatibility.testedVersion`). When you run a different Skydive and its visible windows keep failing the overlay check, the menu shows "Skydive updated. Replies may not work until Skydive Voice updates."
 
 Find your Skydive version with **Not hearing replies?** > **Copy diagnostics** in the Skydive Voice menu.
 

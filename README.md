@@ -1,43 +1,150 @@
-# Skydive Voice
+<p align="center">
+  <img src="docs/images/icon.png" width="128" height="128" alt="Skydive Voice app icon">
+</p>
 
-Skydive Voice gives ChatGPT's Skydive a spoken voice on your Mac. When Skydive shows an answer you asked for, Skydive Voice reads it aloud with Kokoro, a natural voice that runs entirely on your Mac. It lives in the menu bar, turns on by itself when you open Skydive, keeps a private history of answers, and is free and open source (MIT).
+<h1 align="center">Skydive Voice</h1>
 
-It works by reading answers Skydive marks with "Voice reply: … End reply." in its overlay. You add one short instruction to Skydive once, and from then on only those marked answers are spoken.
+<p align="center">
+  <b>Hear ChatGPT Skydive's answers out loud on your Mac.</b><br>
+  A natural voice that runs locally. Free, private and open source.
+</p>
 
-## Requirements
+<p align="center">
+  <a href="https://github.com/moekoelueker/skydive-voice/releases/latest"><img src="https://img.shields.io/github/v/release/moekoelueker/skydive-voice?label=release&color=075e57" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/macOS%2026%2B-Apple%20silicon-1f2328?logo=apple&logoColor=white" alt="macOS 26 or later on Apple silicon">
+  <img src="https://img.shields.io/badge/notarized-by%20Apple-1f2328" alt="Notarized by Apple">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-075e57" alt="MIT license"></a>
+</p>
 
-- A Mac with Apple silicon, macOS 26 or later
-- The ChatGPT app for Mac with Skydive
-- About 95 MB for the voice, downloaded once
-- Headphones, so Skydive doesn't hear its own answers
+<p align="center">
+  <a href="https://moelueker.com/tools/skydive-voice?utm_source=github&utm_medium=readme&utm_campaign=skydive-voice">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/images/download-dark.png">
+      <img src="docs/images/download-light.png" width="284" alt="Download Skydive Voice for Mac">
+    </picture>
+  </a>
+</p>
 
-## Install
+<p align="center">
+  <sub>The button opens moelueker.com, where you can also hear the voice. Or grab <a href="https://github.com/moekoelueker/skydive-voice/releases/latest/download/Skydive-Voice.dmg">Skydive-Voice.dmg</a> straight from the <a href="https://github.com/moekoelueker/skydive-voice/releases/latest">latest release</a>. It's the same notarized file.</sub>
+</p>
 
-1. Download **Skydive-Voice.dmg** from the [latest release](https://github.com/moekoelueker/skydive-voice/releases/latest).
-2. Open it and drag Skydive Voice to Applications. Open it from there.
-3. The Setup Guide walks you through the rest:
-   - **Voice.** Downloads the Kokoro voice files from Hugging Face ([FluidInference/kokoro-82m-coreml](https://huggingface.co/FluidInference/kokoro-82m-coreml), Apache-2.0, pinned revision `006395f`). Every file is checked against a fixed SHA-256 before it is used. If you already have the same files, choose **Use files you already have…**.
-   - **Screen Recording.** macOS asks for this because Skydive shows answers in overlay windows. Skydive Voice reads only Skydive's overlay windows, never the rest of your screen, and saves or uploads no images. macOS may ask you to quit and reopen; the guide continues where it stopped.
-   - **Instruction.** Copy the instruction and paste it at the end of ChatGPT Settings > Skydive > Custom instructions (not the general custom instructions). It syncs to Skydive on your other Macs.
-   - **Test** the voice, then **Try it**: ask Skydive "What is two plus two?" and hear the answer.
-   - **Done.** Choose whether to save history, open at login and speak automatically when Skydive opens. All three are on by default and can be changed in Settings > General.
+<p align="center">
+  <a href="https://moelueker.com/tools/skydive-voice?utm_source=github&utm_medium=readme&utm_campaign=skydive-voice">Website</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#download-and-install">Install</a> ·
+  <a href="#privacy">Privacy</a> ·
+  <a href="#support-the-project">Star and support</a>
+</p>
+
+<br>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/playback-dark.gif">
+    <img src="docs/images/playback-light.gif" width="600" alt="The Skydive Voice playback pill reading an answer: the progress bar fills, the pointer pauses and resumes playback, then clicks Faster once to go from 1.25x to 1.35x">
+  </picture>
+</p>
+
+<p align="center">
+  <sub>Pause, skip back or change the speed while you listen. <a href="https://moelueker.com/tools/skydive-voice?utm_source=github&utm_medium=readme&utm_campaign=skydive-voice">Hear the voice</a> on the website.</sub>
+</p>
+
+---
+
+When Skydive shows an answer you asked for, Skydive Voice reads it aloud with Kokoro. It lives in the menu bar, turns on by itself when you open Skydive and keeps a private history of answers.
+
+- **Marked answers only.** It speaks only the answers Skydive marks for it, nothing else on your screen.
+- **Runs on your Mac.** The Kokoro voice runs locally. Skydive Voice uploads nothing and needs no account.
+- **On by itself.** It turns on when Skydive opens, speaks only on outputs you approved and pauses during calls.
+- **A playback pill.** The answer's text with pause, skip back and forward, and speed from 0.75× to 3×.
+- **Private History.** Every marked answer, grouped by session, searchable and replayable, kept on your Mac.
+- **Updates itself.** Developer ID signed, notarized by Apple, and every update is checked against a key built into the app.
+
+## How it works
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"primaryColor": "#075e57", "primaryTextColor": "#ffffff", "primaryBorderColor": "#075e57", "lineColor": "#6b8a87", "fontSize": "14px"}}}%%
+flowchart LR
+    A["You ask Skydive<br/>a question"] --> B["Skydive marks its answer<br/>Voice reply: … End reply."]
+    B --> C["Skydive Voice reads<br/>only Skydive's overlay"]
+    C --> D["Kokoro speaks it<br/>on your Mac"]
+```
+
+Skydive Voice reads answers Skydive marks with "Voice reply: … End reply." in its overlay. You add one short instruction to Skydive once, and from then on only those marked answers are spoken.
+
+## Download and install
+
+You need a Mac with Apple silicon and macOS 26 or later, the ChatGPT app for Mac with Skydive, about 95 MB for the voice (downloaded once), and headphones, so Skydive doesn't hear its own answers.
+
+1. **Download.** On your Mac, open [moelueker.com/tools/skydive-voice](https://moelueker.com/tools/skydive-voice?utm_source=github&utm_medium=readme&utm_campaign=skydive-voice) and click **Download for Mac**. Your browser saves **Skydive-Voice.dmg** to Downloads. The [latest release](https://github.com/moekoelueker/skydive-voice/releases/latest) on GitHub has the same file.
+2. **Install.** Open the DMG and drag Skydive Voice to Applications.
+
+   <p align="center">
+     <img src="docs/images/install.png" width="600" alt="The Skydive Voice disk image window: drag the app to the Applications folder, then open it from Applications">
+   </p>
+
+3. **Open it from Applications.** The first time, macOS asks whether to open an app downloaded from the internet. Click **Open**. The Setup Guide then walks you through the rest: the voice download, Screen Recording, one instruction for Skydive, a voice test and a first answer.
+
+   <p align="center">
+     <picture>
+       <source media="(prefers-color-scheme: dark)" srcset="docs/images/setup-dark.png">
+       <img src="docs/images/setup-light.png" width="520" alt="Setup Guide step 3: copy the instruction and paste it into ChatGPT Settings > Skydive > Custom instructions">
+     </picture>
+   </p>
+
+<details>
+<summary><b>What each setup step does</b></summary>
+<br>
+
+- **Voice.** Downloads the Kokoro voice files from Hugging Face ([FluidInference/kokoro-82m-coreml](https://huggingface.co/FluidInference/kokoro-82m-coreml), Apache-2.0, pinned revision `006395f`). Every file is checked against a fixed SHA-256 before it is used. If you already have the same files, choose **Use files you already have…**.
+- **Screen Recording.** macOS asks for this because Skydive shows answers in overlay windows. Skydive Voice reads only Skydive's overlay windows, never the rest of your screen, and saves or uploads no images. macOS may ask you to quit and reopen; the guide continues where it stopped.
+- **Instruction.** Copy the instruction and paste it at the end of ChatGPT Settings > Skydive > Custom instructions (not the general custom instructions). It syncs to Skydive on your other Macs.
+- **Test** the voice, then **Try it**: ask Skydive "What is two plus two?" and hear the answer.
+- **Done.** Choose whether to save history, open at login and speak automatically when Skydive opens. All three are on by default and can be changed in Settings > General.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/setup-done-dark.png">
+    <img src="docs/images/setup-done-light.png" width="420" alt="The Setup Guide's last step: Save history, Open at login and Speak automatically when Skydive opens, all on">
+  </picture>
+</p>
 
 Nothing starts by itself until setup is done, and a copy opened from the disk image only offers to move itself to Applications. Reopen the guide any time from the menu bar icon.
+
+</details>
 
 ## Using it
 
 Open Skydive as usual. Skydive Voice watches quietly and turns on automatic replies when Skydive's overlay appears. New marked answers are spoken; answers already on screen are saved but never spoken. If you turned that off in Settings > General, choose **Start automatic replies…** in the menu instead.
 
+While speaking, a small playback pill shows the answer with pause, skip back and forward (3, 5, 10 or 15 seconds), speed (0.75× to 3×) and stop. Settings has the speed, the pill's position, keyboard shortcuts (Control + Option + period stops speech by default) and Light, Dark or System appearance.
+
+<p align="center">
+  <img src="docs/images/settings.png" width="480" alt="Settings > Playback: speaking speed, skip interval, the playback pill and its position, two approved outputs, and a question asking whether to speak on MacBook Pro Speakers">
+</p>
+
+<details>
+<summary><b>Outputs, calls and other pauses</b></summary>
+<br>
+
 - **Outputs.** Automatic speech plays only on outputs you approved. The first time on a new output, click **Speak here** in the menu or in Settings. Built-in and display speakers remind you that people nearby will hear answers, and so does any Bluetooth or USB output, because the app can't tell headphones from a speaker there. Only wired headphones are approved by the Setup Guide's voice test alone. Switching to an output you haven't approved pauses automatic speech, and switching back resumes it. Settings > Playback lists approved outputs, each with Remove.
-- **Calls and recordings.** While another app uses the microphone, automatic speech pauses and answers are kept for replay. Only Skydive's own listening is exempt; a voice conversation in the ChatGPT app pauses it too. **Allow anyway for this session** lifts the pause until Skydive quits. **Always allow while <app> uses the mic** stores that app, so recorders and streaming tools never pause it. Settings > General lists allowed apps with Remove, and **Pause while another app uses the mic** turns the check off.
+- **Calls and recordings.** While another app uses the microphone, automatic speech pauses and answers are kept for replay. Only Skydive's own listening is exempt; a voice conversation in the ChatGPT app pauses it too. **Allow anyway for this session** lifts the pause until Skydive quits. **Always allow while &lt;app&gt; uses the mic** stores that app, so recorders and streaming tools never pause it. Settings > General lists allowed apps with Remove, and **Pause while another app uses the mic** turns the check off.
 - **Other pauses.** After three automatic replies within a minute, the next one pauses automatic speech, in case Skydive is hearing itself. Locking the Mac, sleep and the screensaver turn monitoring off; after unlock it comes back for the same Skydive session. If you turn automatic replies off yourself, they stay off until Skydive quits and opens again.
 - **Manual mode.** **Start in manual mode** collects marked answers silently. **Replay last answer** and **Recent answers** in the menu play them.
 
-While speaking, a small playback pill shows the answer with pause, skip back and forward (3, 5, 10 or 15 seconds), speed (0.75× to 3×) and stop. Settings has the speed, the pill's position, keyboard shortcuts (Control + Option + period stops speech by default) and Light, Dark or System appearance.
+</details>
 
 ## History
 
 **History…** in the menu opens every recognized marked answer, grouped into Skydive sessions (one Skydive run, or a new session after 30 minutes without answers). Each entry has its time, whether it was spoken, an optional topic and a question you can add. Search covers answers, questions and titles, and **Replay** works without Skydive running.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/history-dark.png">
+    <img src="docs/images/history-light.png" width="100%" alt="The History window: sessions grouped by day on the left; answers with their time, spoken state, question, Replay, Copy and Delete on the right">
+  </picture>
+</p>
 
 History is on by default and starts once setup is finished (the Setup Guide's last step shows the choice), so nothing is saved if you skip setup. Turn off **Save history** in Settings > General to stop saving; what is already saved stays until you clear it. **Keep history** removes answers older than 30 or 7 days, and **Clear all history…** deletes the database and starts fresh.
 
@@ -56,6 +163,8 @@ The optional topic instruction (Settings > Setup > Optional topic labels) asks S
 
 Skydive Voice updates itself with [Sparkle](https://sparkle-project.org). Updates are Developer ID signed and notarized by Apple, and every update and the update feed carry an EdDSA signature the app checks against the key built into it. Choose **Check for Updates…** in the menu or in Settings > About any time.
 
+Want an email when a new version ships, for example after a Skydive update breaks something? Sign up for [update alerts](https://moelueker.com/tools/skydive-voice?utm_source=github&utm_medium=readme&utm_campaign=skydive-voice#update-alerts). No other emails. You can also watch this repository's releases.
+
 ## Not hearing replies?
 
 Choose **Not hearing replies?** in the menu. It checks Screen Recording, Skydive, its overlay, the voice files and the voice, and **Copy diagnostics** puts versions and on or off states on the clipboard (never answers, paths or names) for a [bug report](https://github.com/moekoelueker/skydive-voice/issues/new?template=bug.yml).
@@ -69,12 +178,22 @@ Choose **Not hearing replies?** in the menu. It checks Screen Recording, Skydive
 
 ## Uninstall
 
+<details>
+<summary><b>Remove Skydive Voice and everything it kept</b></summary>
+<br>
+
 1. In **Not hearing replies?**, choose **Remove Skydive Voice data…**. This deletes the voice files, history and the app's settings and turns off Open at login.
 2. Remove the Skydive Voice paragraph from ChatGPT Settings > Skydive > Custom instructions.
 3. Reset Screen Recording in Terminal with `tccutil reset ScreenCapture com.zenalabs.SkydiveVoice`, then drag Skydive Voice to the Trash.
 4. If you skipped step 1 (or the app is already gone), remove what it kept by hand: delete `~/Library/Application Support/Skydive Voice` and run `defaults delete com.zenalabs.SkydiveVoice`.
 
+</details>
+
 ## Build from source
+
+<details>
+<summary><b>Build, test and release</b></summary>
+<br>
 
 Apple silicon, macOS 26 SDK, Swift 6.2 (Xcode 26.2 or later) and an Apple Development signing identity.
 
@@ -87,10 +206,26 @@ Apple silicon, macOS 26 SDK, Swift 6.2 (Xcode 26.2 or later) and an Apple Develo
 
 `./build.sh` downloads Sparkle 2.9.6 (checksum pinned) and builds the voice worker in `Worker/` with SwiftPM on [FluidAudio](https://github.com/FluidInference/FluidAudio) 0.15.6, pinned by commit. The app itself is compiled from `Sources/*.swift`. `scripts/check-bundle.sh` runs on every build and fails if anything unexpected is inside the app, including any espeak-derived file. Set `APP_OUTPUT` to stage a build somewhere else while a copy is running. `bench`, `cold` and `offline` need real voice files: set `SKYDIVE_VOICE_MODELS` to a folder holding them, or run `.build/check download <new folder>` first (the folder must not exist yet) and point `SKYDIVE_VOICE_MODELS` at `<new folder>/Models`. Tests never read or write the app's own folder in Application Support. The worker protocol is described in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
+The pictures in this README come from the app's own views: run `./build.sh snapshots`, then `scripts/readme-media/render.sh` (needs ffmpeg).
+
 Releases: `scripts/release.sh VERSION` builds, signs with Developer ID, notarizes, staples and writes the disk images and the signed appcast to `dist/VERSION` (`--prepare-only` stops before notarization; a later full run replaces that output, and a notarized release is never deleted by the script). It needs release notes in `docs/release-notes/VERSION.txt`, a build number above the live feed's, and a notarytool keychain profile (an App Store Connect API key or an app-specific password; the script prints both commands when the profile is missing). `scripts/rehearse-update.sh` rehearses a full Sparkle update on localhost under a separate bundle identifier (an update with a wrong signature must be rejected; the genuine one must install and keep preferences and an enabled login item), and `scripts/verify-release.sh VERSION` checks a published release.
+
+</details>
+
+## Support the project
+
+Skydive Voice is free, and it stays free. If it saves you time:
+
+- **Star this repository.** It helps other Skydive users find it.
+- **[Buy me a coffee](https://buymeacoffee.com/moelueker).** It helps me keep the app working when Skydive changes.
+- **Report what breaks.** A [bug report](https://github.com/moekoelueker/skydive-voice/issues/new?template=bug.yml) with Copy diagnostics, or a note in the [Skydive versions issue](https://github.com/moekoelueker/skydive-voice/issues/1), helps everyone.
+
+<p align="center">
+  <a href="https://buymeacoffee.com/moelueker"><img src="https://img.shields.io/badge/Buy%20me%20a%20coffee-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black" alt="Buy me a coffee"></a>
+</p>
 
 ## License
 
 Skydive Voice is MIT licensed; see [LICENSE](LICENSE). It bundles Sparkle (MIT) and FluidAudio (Apache-2.0) with their dependencies, and downloads the Kokoro-82M Core ML voice (Apache-2.0); see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). No espeak-ng code or data is used or shipped.
 
-Not affiliated with OpenAI. ChatGPT and Skydive are trademarks of OpenAI.
+Made by [Moe Lueker](https://moelueker.com/tools/skydive-voice?utm_source=github&utm_medium=readme&utm_campaign=skydive-voice). Not affiliated with OpenAI. ChatGPT and Skydive are trademarks of OpenAI.
