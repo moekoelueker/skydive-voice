@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Known Skydive versions
+    url: https://github.com/moekoelueker/skydive-voice/blob/main/docs/known-skydive-versions.md
+    about: Check whether your Skydive version is known to work before reporting.

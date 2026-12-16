@@ -1,0 +1,7 @@
+First public release.
+Reads ChatGPT Skydive's answers out loud in a natural voice that runs on your Mac. Actions stay silent.
+A small playback pill with the text, speed control, pause and skip.
+Turns on by itself when Skydive opens, only on audio outputs you approved, and pauses during calls.
+A private, searchable History of answers that stays on your Mac.
+A Setup Guide that downloads the voice once (95 MB, checked file by file) and walks you through Screen Recording and the Skydive instruction.
+Signed, notarized and updates itself.

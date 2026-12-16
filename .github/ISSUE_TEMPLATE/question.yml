@@ -1,0 +1,19 @@
+name: Question
+description: Ask how something works, or suggest an idea
+labels: [question]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please don't paste answers, questions or screenshots that show private content. If something is broken, the bug report form asks for the diagnostics that help most.
+  - type: textarea
+    id: question
+    attributes:
+      label: Question or idea
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Skydive Voice version (optional)
+      description: Settings > About shows it.

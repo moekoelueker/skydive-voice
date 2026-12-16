@@ -1,0 +1,10 @@
+*.app/
+.build/
+.DS_Store
+.claudex/
+internal/
+Design/
+build/
+dist/
+*.dmg
+*.zip
