@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ServiceManagement
 
 #if !TESTING // main.swift, which defines Companion, is not part of the test build.
@@ -21,6 +22,29 @@ private enum Release {
     /// until that first load finishes (the cache folder appears early in the load).
     static var coldWarm = false
     static let successes: Set<String> = ["Watching Skydive", "Waiting for a marked reply", "Marked reply detected"]
+    /// Remove Skydive Voice data is running (an update waits for it, U9).
+    static var removing = false
+    /// The update gate's microphone listeners: the call guard's Core Audio listeners in an
+    /// instance of their own, started only while the microphone is the remaining blocker (U13).
+    static var updateMic: InputActivity?
+    static var updateObservers: [NSObjectProtocol] = []
+    static var installerWatch: AnyCancellable?
+    static var whatsNew: WhatsNewWindow?
+    static var updateComplete: UpdateCompleteWindow?
+    static var completeObserver: NSObjectProtocol?
+    /// The end of a shortcut recording looks at a waiting update again (Astra 5).
+    static var recordingWatch: RecordingWatch?
+
+    /// The Skydive process the update gate looks at. Rehearsal builds only (build.sh defines
+    /// REHEARSAL for scripts/rehearse-update.sh): the rehearsal can switch the Skydive check off for
+    /// a leg once it saw a real Skydive on this Mac hold the install. Other builds do not contain
+    /// this, and the bundle check rejects a binary that does.
+    static func skydive() -> pid_t? {
+        #if REHEARSAL
+        if Updates.rehearsal && UserDefaults.standard.bool(forKey:"rehearsal.ignoreSkydive") {return nil}
+        #endif
+        return Identity.sky()
+    }
 }
 
 extension Companion {
@@ -40,12 +64,19 @@ extension Companion {
             self.icon()
         }
         // Quit cleanly on SIGTERM too (logout tools, the update rehearsal), so the worker
-        // stops and Sparkle can finish an update that waits for the app to quit.
+        // stops and Sparkle can finish an update that waits for the app to quit. Like Quit and
+        // logout, it is never held back by an update (U11).
         signal(SIGTERM,SIG_IGN)
         let terminate = DispatchSource.makeSignalSource(signal:SIGTERM,queue:.main)
-        terminate.setEventHandler {NSApp.terminate(nil)}
+        terminate.setEventHandler {Updates.shared.model.quit();NSApp.terminate(nil)}
         terminate.resume()
         Release.terminate = terminate
+        // Logout or shutdown: like Quit, unless it gets cancelled (UpdateModel.powerOff).
+        NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.willPowerOffNotification,object:nil,queue:.main) { _ in
+            MainActor.assumeIsolated {Updates.shared.model.powerOff()}
+        }
+        connectUpdates()
+        connectUpdateComplete()
         // The guide's window and model are made only when it is shown (no window, view
         // or timer at launch otherwise). A 0.4 upgrade completes from its Done screen.
         let needsMove = AppLocation.needsMove()
@@ -95,6 +126,8 @@ extension Companion {
             Release.guide?.model.forgetForRemoval()
             // A download or a fingerprint check stops and has really ended before the folder
             // goes, so nothing recreates it and no late completion warms the voice (REV-13).
+            Release.removing = true
+            defer {Release.removing = false;Updates.shared.model.reevaluate()}
             await VoiceInstaller.shared.stopForRemoval()
             // History closes its connection on .skydiveVoiceWillRemoveData before the
             // folder goes, and stays closed until setup completes again.
@@ -148,7 +181,9 @@ extension Companion {
         model.found = { [weak self] text in self?.always.tryItFound(text) }
         model.mayAutoPlay = { [weak self] in self?.always.guidePlaybackAllowed(automatic:true) ?? false }
         model.diagnose = { [weak self] in self?.tryItProblem() ?? .noOverlay }
-        model.relaunch = { AppLocation.relaunch() }
+        // The relaunch is a quit like any other: no update install starts on the way out (Neon 4 #5).
+        model.relaunch = { if !needsMove {Updates.shared.model.quit()}; AppLocation.relaunch() }
+        model.quit = { [weak self] in if needsMove {NSApp.terminate(nil)} else {self?.quit()} }
         model.move = { [weak model] in
             do {AppLocation.relaunch(try AppLocation.moveToApplications())}
             catch {model?.moveError = (error as? AppLocation.MoveError ?? .failed).message}
@@ -172,7 +207,15 @@ extension Companion {
         let window = SetupGuideWindow(model:model,installer:.shared,display:display,coldStart:{
             Release.coldWarm || !Self.voiceCacheExists()
         })
-        model.close = { [weak window] in window?.hide() }
+        model.close = { [weak window] in
+            window?.hide()
+            // The guide held a waiting update and Update complete: both look again now (Neon 4 #5).
+            guard !needsMove else {return}
+            DispatchQueue.main.async {
+                Updates.shared.model.reevaluate()
+                Updates.shared.complete.showIfFree()
+            }
+        }
         Release.guide = window
         return model
     }
@@ -237,11 +280,21 @@ extension Companion {
         d.overlayMatched = Release.successes.contains(captureStatus)
         d.permission = CGPreflightScreenCaptureAccess()
         d.mode = controls.automatic ? "automatic" : controls.enabled ? "manual" : "off"
+        d.callDetection = always.callDetection
         d.voiceStatus = speech.status
         d.voiceFiles = VoiceFiles.files.filter {VoiceFiles.size(of:VoiceFiles.root.appendingPathComponent($0.path)) == $0.size}.count
         d.setupCompleted = SetupState.completed
         d.location = AppLocation.translocated(AppLocation.bundle) ? "a translocated copy"
             : AppLocation.readOnly(AppLocation.bundle) ? "a read-only volume" : "a writable folder"
+        let updates = Updates.shared
+        d.updatesChecks = updates.preferences.checksDaily
+        d.updatesAutomatic = updates.preferences.installsAutomatically
+        d.updatesStarted = updates.model.started
+        d.updates = updates.model.diagnostics
+        d.updateStatus = UpdateCopy.status(updates.model.state)
+        let failures:Set<UpdateResult> = [.offline,.server,.feedRejected,.updateRejected,.diskFull,.notWritable,.installFailed,.failed]
+        d.updateProblem = updates.model.lastInstallFailed || updates.model.blocker == .notWritable
+            || (updates.model.phase == .idle && failures.contains(updates.model.lastCheck?.result ?? .noUpdate))
         return d
     }
 
@@ -260,7 +313,185 @@ extension Companion {
         let passed = windows.overlay > 0 && Release.successes.contains(captureStatus)
         let show = Release.watch.observe(version:SkydiveCompatibility.installedVersion(pid:pid),visible:windows.elevated,
                                          failing:!passed,dismissed:SetupState.defaults.string(forKey:SkydiveCompatibility.dismissedKey))
-        if show && !Release.notice {Release.notice = true;icon()}
+        // Opus F9: notes with regions that never parse on an untested version (not unmarked answers).
+        let notes = Release.watch.observeNotes(version:SkydiveCompatibility.installedVersion(pid:pid),
+                                               regions:captureStatus == "Waiting for a marked reply" && NoteLog.shared.last?.reason != .unmarked,
+                                               parsed:captureStatus == "Marked reply detected",
+                                               dismissed:SetupState.defaults.string(forKey:SkydiveCompatibility.dismissedKey))
+        if (show || notes) && !Release.notice {Release.notice = true;icon()}
+    }
+}
+
+// MARK: - Updates
+
+extension Companion {
+    static let updateRow = "update"
+
+    /// The one-time move from 1.0.0 (U21, U22), before the updater starts and before Settings
+    /// reads the switches. The 0.4 check decides first, so a 0.4 upgrade is never told about it
+    /// here (it chooses in the Setup Guide, U23).
+    func migrateUpdates() {
+        _ = SetupGuideModel.upgrading(SetupState.defaults)
+        if Updates.shared.model.store.migrate() {Updates.shared.model.migrated()}
+        always.settings.reloadUpdates()
+    }
+
+    /// Update complete waits for the Setup Guide and any answer, then shows once (after launch).
+    private func connectUpdateComplete() {
+        let complete = Updates.shared.complete
+        complete.connect(blocked:{ [weak self] in Release.guide?.onScreen() == true || (self?.speech.inUse ?? false) },
+                         present:{ [weak self] focus in self?.showUpdateComplete(focus) },
+                         watchWindows:{ on in
+            if let observer = Release.completeObserver {NotificationCenter.default.removeObserver(observer)}
+            Release.completeObserver = nil
+            guard on else {return}
+            // A closing window is still on screen while this runs: look again on the next turn.
+            Release.completeObserver = NotificationCenter.default.addObserver(forName:NSWindow.willCloseNotification,object:nil,queue:.main) { _ in
+                DispatchQueue.main.async {Updates.shared.complete.showIfFree()}
+            }
+        })
+        Updates.shared.completeWindow = {Release.updateComplete}
+        // After launch finished, so a guide that opens at launch is on screen by then.
+        DispatchQueue.main.async {complete.showIfFree()}
+    }
+    private func showUpdateComplete(_ focus:AfterUpdateFocus) {
+        let updates = Updates.shared
+        let window = UpdateCompleteWindow(version:Updates.runningVersion,page:updates.whatsNew.page,model:updates.model)
+        window.closed = {updates.whatsNew.opened()}
+        Release.updateComplete = window
+        window.show(focus)
+    }
+
+    /// After an update relaunched the app: one quiet row, until opened once or 7 days pass.
+    func addWhatsNewRow() {
+        guard let version = Updates.shared.whatsNew.menuRow() else {return}
+        row("What’s new in \(version)…",#selector(openWhatsNew))
+    }
+    @objc func openWhatsNew() {
+        let whatsNew = Updates.shared.whatsNew
+        guard let page = whatsNew.page else {return}
+        whatsNew.opened()
+        Updates.shared.complete.cancel()
+        let window = Release.whatsNew ?? WhatsNewWindow(page:page)
+        Release.whatsNew = window
+        AppWindows.present(window)
+    }
+
+    /// The menu's update row, where Check for Updates… always was (3.4).
+    func addUpdateRow() {
+        let model = Updates.shared.model
+        let state = model.state
+        let title = UpdateCopy.menuTitle(state)
+        let offered = state.phase.showsUpdate && !state.clickPending
+        let row = row(title,#selector(checkForUpdates),enabled:model.actionable)
+        row.representedObject = Self.updateRow
+        if offered {
+            row.attributedTitle = updateTitle(title)
+            row.image = Self.updateImage(teal:true)
+            row.toolTip = UpdateCopy.help(state)
+            row.setAccessibilityHelp(UpdateCopy.accessibilityHint(state))
+        }
+    }
+    /// The row's symbol: teal, or a plain template while the row is highlighted.
+    static func updateImage(teal:Bool)->NSImage? {
+        let image = NSImage(systemSymbolName:"arrow.down.circle.fill",accessibilityDescription:nil)
+        return teal ? image?.withSymbolConfiguration(.init(paletteColors:[updateTeal])) : image
+    }
+    /// Ink.accent as an AppKit color: 0x075e57 in light, 0x72dfcd in dark.
+    static let updateTeal = NSColor(name:nil) { appearance in
+        appearance.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua
+            ? NSColor(red:0x72/255,green:0xdf/255,blue:0xcd/255,alpha:1) : NSColor(red:0x07/255,green:0x5e/255,blue:0x57/255,alpha:1)
+    }
+    func updateTitle(_ title:String)->NSAttributedString {
+        NSAttributedString(string:title,attributes:[.foregroundColor:Self.updateTeal,.font:NSFont.menuFont(ofSize:0)])
+    }
+
+    /// What the update gate reads from the app (3.3). The microphone and Skydive's overlay are
+    /// read separately and only when needed (UpdateModel.gate).
+    func connectUpdates() {
+        let model = Updates.shared.model
+        model.host.clock = { [weak self] in self?.always.clock() ?? now() }
+        model.host.snapshot = { [weak self] click in self?.updateSnapshot() ?? SafeSnapshot(quitting:true) }
+        model.host.microphone = {
+            // Rehearsal builds only (build.sh defines REHEARSAL for scripts/rehearse-update.sh):
+            // the rehearsal can switch the microphone check off for a leg once it saw the install
+            // held for a real call on this Mac. Other builds do not contain this, and the bundle
+            // check rejects a binary that does (S9).
+            #if REHEARSAL
+            if Updates.rehearsal && UserDefaults.standard.bool(forKey:"rehearsal.ignoreMicrophone") {return false}
+            #endif
+            return MicGuard.inUseNow()
+        }
+        model.host.overlay = { [weak self] in
+            self?.always.updateOverlay(running:Release.skydive()) {OverlayProbe.visibility($0)} ?? (false,nil)
+        }
+        model.host.listenToMicrophone = { on in
+            guard on else {Release.updateMic?.stop();Release.updateMic = nil;return false}
+            let input = Release.updateMic ?? {
+                let input = InputActivity()
+                input.changed = {DispatchQueue.main.async {Updates.shared.model.reevaluate()}}
+                Release.updateMic = input
+                input.start()
+                return input
+            }()
+            return input.state?.complete == true
+        }
+        model.host.watchWindows = { on in
+            let center = NotificationCenter.default
+            Release.updateObservers.forEach(center.removeObserver)
+            Release.updateObservers = []
+            Release.installerWatch = nil
+            guard on else {return}
+            // A closing window is still visible while this runs: look again on the next turn
+            // (lead round 3).
+            let later:@Sendable (Notification)->Void = { _ in
+                DispatchQueue.main.async {MainActor.assumeIsolated {Updates.shared.model.reevaluate()}}
+            }
+            Release.updateObservers = [
+                center.addObserver(forName:NSWindow.willCloseNotification,object:nil,queue:.main,using:later),
+                center.addObserver(forName:NSWindow.didEndSheetNotification,object:nil,queue:.main,using:later),
+                center.addObserver(forName:NSWindow.didMiniaturizeNotification,object:nil,queue:.main,using:later),
+            ]
+            // The voice files' work starting or ending, never each progress step (S2).
+            Release.installerWatch = VoiceInstaller.shared.busyChanges.sink { _ in
+                DispatchQueue.main.async {Updates.shared.model.reevaluate()}
+            }
+        }
+        model.host.changed = { [weak self] in self?.icon() }
+        // Escape, a new shortcut or Settings losing focus ends a recording: nothing else may happen
+        // on this Mac for a while, so a click that waited for it looks again now.
+        Release.recordingWatch = RecordingWatch(keys) {Updates.shared.model.reevaluate()}
+        always.settings.updatesChanged = {Updates.shared.model.automaticChanged()}
+        if Updates.rehearsal {
+            Updates.shared.rehearsalCommands = [
+                "openSettings": { [weak self] in self?.openPreferences() },
+                "closeWindows": { for window in NSApp.windows where window.styleMask.contains(.titled) && window.isVisible {window.close()} },
+                "click": {Updates.shared.check()},
+                "recheck": {Updates.shared.model.reevaluate()},
+            ]
+        }
+    }
+
+    func updateSnapshot()->SafeSnapshot {
+        var s = SafeSnapshot()
+        s.read(speech)
+        s.setupGuide = Release.guide?.onScreen() ?? false
+        s.modal = NSApp.modalWindow != nil
+        for window in NSApp.windows {
+            if window.attachedSheet != nil {s.sheet = true}
+            guard window.styleMask.contains(.titled), window.isVisible || window.isMiniaturized, !(window is VoicePanel) else {continue}
+            s.windows.append(window is PreferencesWindow ? .settings : Updates.isSparkle(window) ? .sparkle : .other)
+        }
+        s.recording = keys.recording != nil
+        s.menu = tracking
+        let installer = VoiceInstaller.shared
+        s.voiceFiles = installer.working || installer.checking || installer.importing || Release.removing
+        let bundle = Bundle.main.bundleURL
+        let manager = FileManager.default
+        s.writable = manager.isWritableFile(atPath:bundle.path) && manager.isWritableFile(atPath:bundle.deletingLastPathComponent().path)
+        // Per Skydive process, monitoring on or off: a new one starts its quiet minutes now (F4).
+        always.updateSkydive(&s,running:Release.skydive())
+        return s
     }
 }
 
@@ -284,6 +515,20 @@ func rehearsalLogin(_ arguments:[String]) -> Int32 {
     return 0
 }
 
+/// `SkydiveVoice --rehearsal-seed-history`, in update-rehearsal builds only: writes three small
+/// answers to this copy's own history (the rehearsal's folder) and exits, so the rehearsal can
+/// prove History survives an update. Release builds exit 64.
+func rehearsalSeedHistory() -> Int32 {
+    guard Updates.rehearsal else {return 64}
+    let archive = HistoryArchive()
+    for (i,text) in ["The sky is blue.","Two plus two is four.","Caf\u{E9} au lait has milk in it."].enumerated() {
+        _ = archive.record(text,topic:"Rehearsal \(i + 1)",at:Date().addingTimeInterval(Double(i)),skydive:nil)
+    }
+    archive.flush()
+    archive.shutdown()
+    return archive.failed ? 1 : 0
+}
+
 /// `SkydiveVoice --smoke-test`: no window, no permission prompt. Proves the bundle
 /// loads Sparkle from its own Frameworks folder and that the embedded worker passes
 /// the same-team signature check and answers hello. Used by scripts/release.sh.
@@ -302,3 +547,18 @@ func releaseSmokeTest() -> Int32 {
     return 0
 }
 #endif
+
+/// The quit Apple event macOS sends for a logout, restart or shutdown names its reason
+/// (kAEQuitReason, AERegistry.h). Such a quit is never cancelled by an update, also when it
+/// reaches applicationShouldTerminate before NSWorkspace's power-off notice (Neon 5 #1).
+enum SystemQuit {
+    static let reasons: Set<OSType> = [OSType(kAEQuitAll), OSType(kAEShutDown), OSType(kAERestart), OSType(kAEReallyLogOut),
+                                       OSType(kAELogOut), OSType(kAEShowRestartDialog), OSType(kAEShowShutdownDialog)]
+    static func current() -> Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventClass == AEEventClass(kCoreEventClass), event.eventID == AEEventID(kAEQuitApplication) else { return false }
+        let keyword = AEKeyword(kAEQuitReason)
+        guard let reason = event.attributeDescriptor(forKeyword: keyword) ?? event.paramDescriptor(forKeyword: keyword) else { return false }
+        return reasons.contains(reason.enumCodeValue) || reasons.contains(reason.typeCodeValue)
+    }
+}

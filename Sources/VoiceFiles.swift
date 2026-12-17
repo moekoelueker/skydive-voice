@@ -238,10 +238,17 @@ enum VoiceFiles {
         if installed(at: root, files: files) { return true }
         guard complete(at: root, files: files), let before = identities(root, files) else { return false }
         if failures.withLock({ failedChecks[root.path] == before }) { return false }
-        if let checked = checkedIdentities(root, files), checked == before,
-           (try? writeStamp(root, files, checked: checked)) != nil { return true }
-        failures.withLock { failedChecks[root.path] = before }
-        return false
+        guard let checked = checkedIdentities(root, files) else {
+            // A file did not match its fingerprint: remembered until one of them changes.
+            failures.withLock { failedChecks[root.path] = before }
+            return false
+        }
+        // Every file matched. A stamp that cannot be written now (a full disk) or files that
+        // changed during the check are not damage: nothing is remembered, the next check runs
+        // again (Neon audio 7).
+        guard checked == before, (try? writeStamp(root, files, checked: checked)) != nil else { return false }
+        failures.withLock { failedChecks[root.path] = nil }
+        return true
     }
 
     /// The size of a regular file. Nil for anything else, including symbolic links.

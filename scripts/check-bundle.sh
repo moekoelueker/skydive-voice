@@ -53,6 +53,35 @@ for part in Contents/Info.plist Contents/Resources/AppIcon.icns Contents/Resourc
   [[ -e "$app/$part" ]] || fail "missing $part"
 done
 plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Contents/Info.plist" 2>/dev/null || true; }
+
+# Resources holds exactly the icon, the licenses and the release notes of versions up to this
+# one (Settings > About > What's new); a release carries its own version's notes.
+version_le() { # version_le A B: A <= B, compared number by number
+  local IFS=. i
+  local -a a=($1) b=($2)
+  for ((i = 0; i < ${#a[@]} || i < ${#b[@]}; i++)); do
+    (( 10#${a[i]:-0} < 10#${b[i]:-0} )) && return 0
+    (( 10#${a[i]:-0} > 10#${b[i]:-0} )) && return 1
+  done
+  return 0
+}
+version=$(plist CFBundleShortVersionString)
+[[ $version =~ ^[0-9]+(\.[0-9]+)*$ ]] || fail "unexpected version: $version"
+while IFS= read -r -d '' entry; do
+  relative=${entry#"$app/Contents/Resources/"}
+  case $relative in
+    AppIcon.icns|LICENSE|THIRD_PARTY_LICENSES.md) [[ -f "$entry" && ! -L "$entry" ]] || fail "Resources/$relative is not a plain file" ;;
+    ReleaseNotes) [[ -d "$entry" && ! -L "$entry" ]] || fail "Resources/ReleaseNotes is not a folder" ;;
+    ReleaseNotes/*.txt)
+      notes_version=${relative#ReleaseNotes/}; notes_version=${notes_version%.txt}
+      [[ -f "$entry" && ! -L "$entry" && $notes_version =~ ^[0-9]+(\.[0-9]+)*$ ]] || fail "unexpected release notes: $relative"
+      version_le "$notes_version" "$version" || fail "release notes for $notes_version in a $version bundle" ;;
+    *) fail "unexpected resource: Resources/$relative" ;;
+  esac
+done < <(find "$app/Contents/Resources" -mindepth 1 -print0)
+if [[ $mode == --release ]]; then
+  [[ -s "$app/Contents/Resources/ReleaseNotes/$version.txt" ]] || fail "no release notes for $version (docs/release-notes/$version.txt)"
+fi
 key=$(plist SUPublicEDKey)
 [[ ${#key} -eq 44 ]] || fail "SUPublicEDKey is missing or malformed"
 if [[ $mode == --rehearsal ]]; then
@@ -63,7 +92,12 @@ else
     || fail "unexpected update feed"
   [[ -z "$(plist SVUpdateRehearsal)" ]] || fail "the update-rehearsal marker must never ship"
   [[ -z "$(plist NSAppTransportSecurity)" ]] || fail "no App Transport Security exception may ship"
+  # The rehearsal's microphone and Skydive switches are compiled into rehearsal copies only
+  # (build.sh REHEARSAL).
+  for switch in rehearsal.ignoreMicrophone rehearsal.ignoreSkydive; do
+    ! grep -qaF "$switch" "$app/Contents/MacOS/SkydiveVoice" || fail "the update rehearsal's switch $switch is compiled in"
+  done
 fi
 [[ "$(codesign -d --verbose=1 "$app/Contents/Helpers/SkydiveVoiceWorker" 2>&1 | sed -n 's/^Identifier=//p')" \
   == com.zenalabs.SkydiveVoice.Worker ]] || fail "the voice worker has the wrong signing identifier"
-echo "Bundle check passed ($mode): 5 code objects as expected, no espeak data, run paths relative, required parts present."
+echo "Bundle check passed ($mode): 5 code objects as expected, no espeak data, run paths relative, required parts and only allowed resources present."

@@ -81,6 +81,8 @@ struct Inflections {
         if found == nil, word.count > 4, word.hasSuffix("ed"), !word.hasSuffix("eed") { found = stem(word, dropping: 2, base) }
         // A doubled final consonant (stopped, planned), the same pattern Misaki uses for -ing.
         if found == nil, word.count > 5, word.hasSuffix("ed"), doubled(word.dropLast(2)) { found = stem(word, dropping: 3, base) }
+        // -ied from -y (tried, verified).
+        if found == nil, word.count > 4, word.hasSuffix("ied") { found = stem(word, dropping: 3, adding: "y", base) }
         guard let found, let last = found.last else { return nil }
         if "pkfθʃsʧ".contains(last) { return found + "t" }
         if last == "d" { return found + "ᵻd" }
@@ -94,7 +96,11 @@ struct Inflections {
     private static func withIng(_ word: String, _ base: [String: String]) -> String? {
         guard word.count >= 5, word.hasSuffix("ing") else { return nil }
         var found: String?
-        if word.count > 5 { found = stem(word, dropping: 3, base) }
+        // A single vowel and a single consonant before -ing means a silent e (hoping, rating,
+        // biting); the short vowel would have doubled the consonant (hopping). Try hope before
+        // hop then (Neon audio 5).
+        if silentE(word.dropLast(3)) { found = stem(word, dropping: 3, adding: "e", base) }
+        if found == nil, word.count > 5 { found = stem(word, dropping: 3, base) }
         if found == nil { found = stem(word, dropping: 3, adding: "e", base) }
         if found == nil, word.count > 5, doubled(word.dropLast(3)) || word.hasSuffix("cking") {
             found = stem(word, dropping: 4, base)
@@ -106,6 +112,13 @@ struct Inflections {
         return found + "ɪŋ"
     }
 
+    private static func silentE(_ stem: Substring) -> Bool {
+        let letters = Array(stem)
+        guard letters.count >= 3 else { return false }
+        let vowels = "aeiou"
+        let last = letters[letters.count - 1], middle = letters[letters.count - 2], before = letters[letters.count - 3]
+        return !vowels.contains(last) && !"wxy".contains(last) && vowels.contains(middle) && !vowels.contains(before)
+    }
     private static func doubled(_ stem: Substring) -> Bool {
         guard stem.count >= 2, let last = stem.last, "bcdgklmnprstvxz".contains(last) else { return false }
         return stem[stem.index(stem.endIndex, offsetBy: -2)] == last

@@ -161,6 +161,11 @@ enum AppLocation {
         waiter.standardOutput = FileHandle.nullDevice
         waiter.standardError = FileHandle.nullDevice
         guard (try? waiter.run()) != nil else { return }
+        // The new copy opens in the background (a menu bar app is not brought forward at
+        // launch). Yielding to its bundle identifier lets its activate() succeed, so the guide it
+        // reopens can get the keyboard focus too (cooperative activation, NSApplication.h); the
+        // guide's window comes forward either way (SetupGuideWindow.show).
+        if let identifier = Bundle.main.bundleIdentifier { NSApp.yieldActivation(toApplicationWithBundleIdentifier: identifier) }
         NSApp.terminate(nil)
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 struct SettingsView:View {
@@ -6,11 +7,15 @@ struct SettingsView:View {
     @ObservedObject var display:Display
     @ObservedObject var keys:Shortcuts
     let icon:NSImage
-    @State var page = 0
+    /// General first, as the tab row shows it (Neon 3 #2): Settings opens on the page where the
+    /// one-time update note is.
+    @State var page = SettingsView.firstPage
     @ObservedObject var general:GeneralSettings = .shared
     var version = AppInfo.version
-    /// Previews set this; the app asks Sparkle.
-    var updatesAvailable:Bool? = nil
+    /// Updates: the footer's bottom-left button, Settings > General > Updates and About.
+    @ObservedObject var updates:UpdateModel = Updates.shared.model
+    /// About's What's new: this version's release notes (nil without them).
+    var notes:ReleaseNotesPage? = Updates.shared.whatsNew.page
     @State private var copied = false
     @State private var compactCopied = false
     @State private var topicCopied = false
@@ -22,6 +27,7 @@ struct SettingsView:View {
     private var hint:Font {.system(size:13)}
     // Page numbers stay stable (0 Playback, 1 Shortcuts, 2 Setup); General is
     // shown first, as on most Mac apps.
+    static let firstPage = 3
     private let sections = ["Playback","Shortcuts","Setup","General","About"]
     private let order = [3,0,1,2,4]
     private let side:CGFloat = 24
@@ -30,7 +36,7 @@ struct SettingsView:View {
         VStack(spacing:0) {
             header
             if page == 1 {
-            Text(keys.problem.isEmpty ? "Record with ⌃ Control, ⌥ Option or ⌘ Command. Esc cancels." : keys.problem)
+            Text(keys.problem.isEmpty ? Shortcuts.hint : keys.problem)
                 .font(.system(size:14)).foregroundStyle(keys.problem.isEmpty ? ink.detail : ink.warning)
                 .fixedSize(horizontal:false,vertical:true)
                 .frame(maxWidth:.infinity,alignment:.leading)
@@ -41,9 +47,9 @@ struct SettingsView:View {
                     if page == 0 {playback}
                     else if page == 1 {shortcuts}
                     else if page == 2 {setup}
-                    else if page == 3 {GeneralPane(general:general,ink:ink)}
-                    else {AboutPane(ink:ink,version:version,canCheckForUpdates:updatesAvailable ?? Updates.shared.canCheck,
-                                    checkForUpdates:{Updates.shared.check()})}
+                    else if page == 3 {GeneralPane(general:general,updates:updates,ink:ink)}
+                    else {AboutPane(ink:ink,version:version,updateStatus:UpdateCopy.status(updates.state),notes:notes,
+                                    openedNotes:{Updates.shared.whatsNew.opened();Updates.shared.complete.cancel()})}
                 }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,side).padding(.vertical,18)
             }.id(page).scrollBounceBehavior(.basedOnSize)
             footer
@@ -221,11 +227,11 @@ struct SettingsView:View {
                         Text(action.title)
                         Spacer()
                         Button {keys.record(action)} label:{
-                            Text(keys.recording == action ? "Press keys…" : keys.keys[action.id]?.name ?? "Record")
+                            Text(keys.recording == action ? "Press keys…" : keys.keys[action.id]?.display ?? "Record")
                                 .frame(minWidth:86)
                         }.buttonStyle(CapsuleAction(ink:ink,primary:keys.recording == action))
                             .accessibilityLabel("Change shortcut for \(action.title)")
-                            .accessibilityValue(keys.keys[action.id]?.name ?? "Unassigned")
+                            .accessibilityValue(keys.keys[action.id]?.display ?? "Unassigned")
                         if keys.keys[action.id] != nil {
                             Button {keys.assign(nil,to:action)} label:{
                                 Image(systemName:"xmark.circle").frame(width:30,height:32).contentShape(Rectangle())
@@ -306,27 +312,70 @@ struct SettingsView:View {
                 Button(state.actionTitle,action:display.primaryAction(for:state))
                     .buttonStyle(CapsuleAction(ink:ink,primary:true)).fixedSize()
             }
-            if state.canDisable {
-                let always = state.failure == nil && state.micAlways
-                ViewThatFits(in:.horizontal) {
-                    HStack {
-                        if state.failure != nil {Text(state.mode.rawValue).foregroundStyle(ink.detail)}
-                        if always {allowAlways(state)}
-                        Spacer()
-                        turnOff
+            // Bottom left, always: the update control (U26). Right: the monitoring actions when
+            // shown. Narrow windows move "Always allow…" to its own line, then stack the rest.
+            let always = state.canDisable && state.failure == nil && state.micAlways
+            ViewThatFits(in:.horizontal) {
+                HStack(spacing:12) {
+                    updateControl
+                    Spacer(minLength:8)
+                    if state.canDisable && state.failure != nil {Text(state.mode.rawValue).foregroundStyle(ink.detail)}
+                    if always {allowAlways(state)}
+                    if state.canDisable {turnOff}
+                }
+                VStack(alignment:.leading,spacing:6) {
+                    HStack(spacing:12) {
+                        updateControl
+                        Spacer(minLength:8)
+                        if state.canDisable {turnOff}
                     }
-                    VStack(alignment:.trailing,spacing:6) {
-                        if always {allowAlways(state)}
-                        turnOff
-                    }.frame(maxWidth:.infinity,alignment:.trailing)
-                }.font(hint)
-            }
+                    if always {allowAlways(state).frame(maxWidth:.infinity,alignment:.trailing)}
+                }
+                VStack(alignment:.leading,spacing:6) {
+                    updateControl
+                    if state.canDisable {turnOff.frame(maxWidth:.infinity,alignment:.trailing)}
+                    if always {allowAlways(state).frame(maxWidth:.infinity,alignment:.trailing)}
+                }
+            }.font(hint)
         }.padding(.horizontal,side).padding(.vertical,15).background(ink.surface)
         .overlay(alignment:.top) {rule}
     }
 }
 
 extension SettingsView {
+    /// Quiet "Check for Updates" while nothing is offered; a small filled teal "Update to 1.0.2"
+    /// once one is (U15, U26); the same capsule, disabled, while it downloads, restarts or waits.
+    @ViewBuilder fileprivate var updateControl:some View {
+        let model = updates.state
+        let offered = model.phase.showsUpdate && !model.clickPending
+        let busy = model.clickPending || {
+            switch model.phase {case .downloading, .restarting: return true; default: return false}
+        }()
+        if busy {
+            // Downloading, restarting or waiting: a quiet status capsule in readable text, not a
+            // faded button.
+            Label(UpdateCopy.footerTitle(model),systemImage:"hourglass").lineLimit(1)
+                .font(.system(size:13,weight:.semibold)).foregroundStyle(ink.detail)
+                .padding(.horizontal,12).frame(minHeight:28).background(ink.well,in:Capsule()).fixedSize()
+                .help(UpdateCopy.help(model)).accessibilityElement(children:.combine)
+        } else if offered {
+            Button {updates.click()} label:{
+                Label(UpdateCopy.footerTitle(model),systemImage:"arrow.down.circle.fill").lineLimit(1)
+            }
+            .buttonStyle(CapsuleAction(ink:ink,primary:true,compact:true)).fixedSize()
+            .disabled(!updates.actionable)
+            .help(UpdateCopy.help(model))
+            .accessibilityLabel(UpdateCopy.accessibilityLabel(model))
+            .accessibilityHint(UpdateCopy.accessibilityHint(model))
+        } else {
+            Button {updates.click()} label:{
+                Label(UpdateCopy.check,systemImage:"arrow.triangle.2.circlepath").lineLimit(1)
+            }
+            .buttonStyle(.plain).font(.system(size:13)).foregroundStyle(ink.detail).fixedSize()
+            .disabled(!updates.actionable)
+            .help(updates.started ? UpdateCopy.checkHelp : UpdateCopy.unavailableHelp)
+        }
+    }
     fileprivate var turnOff:some View {
         Button("Turn off and clear recent answers") {display.disable()}
             .buttonStyle(.plain).foregroundStyle(ink.accent)
@@ -341,6 +390,9 @@ extension SettingsView {
 
 final class PreferencesWindow:NSWindow {
     let keys:Shortcuts
+    /// The "Screen Recording needed" footer checks by itself while Settings is on screen.
+    private var access:AccessWatch?
+    private var serviceChanges:AnyCancellable?
     init(_ prefs:Preferences,_ display:Display,_ keys:Shortcuts,general:GeneralSettings = .shared) {
         self.keys = keys
         super.init(contentRect:.zero,styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
@@ -350,8 +402,25 @@ final class PreferencesWindow:NSWindow {
         contentView = host
         setContentSize(NSSize(width:VoiceStyle.settingsWidth,height:min(652,(NSScreen.main?.visibleFrame.height ?? 730)-48)))
         center()
+        let watch = AccessWatch(window:self,needed:{[weak display] in display?.service.failure == .permission},
+                                onScreen:{[weak self] in self.map {$0.isVisible && !$0.isMiniaturized} ?? false},
+                                check:{[weak display] in display?.recheckAccess()})
+        access = watch
+        // @Published reports before the change lands: look once it has.
+        serviceChanges = display.$service.receive(on:RunLoop.main).sink {[weak watch] _ in watch?.update()}
     }
     override func resignKey() {keys.cancel();super.resignKey()}
-    func show() {AppWindows.present(self)}
+    private var closing:NSObjectProtocol?
+    /// The one-time update note counts as seen once its card is on screen (UpdatesCard), not when
+    /// Settings opens on another page; it stays until this window closes (U22, Neon 3 #2).
+    func show() {
+        if closing == nil {
+            closing = NotificationCenter.default.addObserver(forName:NSWindow.willCloseNotification,object:self,queue:.main) { _ in
+                MainActor.assumeIsolated {Updates.shared.model.settingsClosed()}
+            }
+        }
+        AppWindows.present(self)
+        access?.update()
+    }
 }
 

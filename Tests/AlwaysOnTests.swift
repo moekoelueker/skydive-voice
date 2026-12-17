@@ -13,8 +13,11 @@ final class FakeLogin:LoginItemService {
     var approval = false
     /// Unregistering fails and the item stays (REV-13).
     var stuck = false
+    /// Registering fails and nothing changes (Neon core 3).
+    var refuses = false
     func register() throws {
         registers += 1
+        if refuses {throw CocoaError(.fileWriteNoPermission)}
         status = approval ? .requiresApproval : .enabled
     }
     func unregister() throws {
@@ -322,10 +325,11 @@ func controllerTests() throws {
     always.clock = {clock}
     always.micEntries = {mic}
     let host = HostLog()
+    var armedFresh:[Bool] = []
     always.host = AlwaysOn.Host(
         monitoring:{(host.enabled,host.automatic)},
         watch:{host.enabled = true;host.automatic = false;host.log.append("watch");always.monitoringChanged(true,watching:true)},
-        start:{host.enabled = true;host.automatic = $0;host.log.append("start \($0)");always.monitoringChanged(true)},
+        start:{armedFresh.append(always.overlayNew);host.enabled = true;host.automatic = $0;host.log.append("start \($0)");always.monitoringChanged(true)},
         stop:{host.enabled = false;host.automatic = false;host.log.append("stop");always.monitoringChanged(false)},
         setAutomatic:{host.automatic = $0;host.log.append("auto \($0)")},
         stopAutomaticSpeech:{host.log.append("hush")})
@@ -341,11 +345,18 @@ func controllerTests() throws {
     precondition(host.log == ["watch"] && always.isWatching && always.probeRunning && !always.scanning)
     spin(0.05)
     precondition(!always.scanning)
+    // A probe sees the overlay absent (explicitly, not only the async first check above): only
+    // that makes its later appearance new (Opus N1).
+    always.probeTick()
+    precondition(!always.scanning && always.probeRunning)
     // Overlay appears: the probe leaves standby, the capture path verifies it.
     overlay = true
     always.probeTick()
     precondition(always.scanning && !always.probeRunning)
     precondition(always.overlayVerified())
+    // Opus F2: the overlay came up after standby verified its absence, so live mode arms fresh
+    // (the answer that brought it up is new); the flag does not outlive the start.
+    precondition(armedFresh == [true] && !always.overlayNew)
     // First time on this output: manual plus the one-click prompt.
     precondition(host.log.last == "start false" && always.prompt?.name == "Headphones")
     var state = ServiceState(mode:.manual)
@@ -373,37 +384,48 @@ func controllerTests() throws {
     always.overlayAbsent()
     precondition(!always.scanning && always.probeRunning)
 
-    // Microphone guard: another app capturing blocks automatic speech;
-    // Skydive, ChatGPT and this app do not.
-    // ChatGPT counts as exempt only when its code signature verifies (faked here).
-    always.trusted = {$0.pid == 5151}
+    // Microphone guard (fix round 2): only a call app capturing pauses automatic speech.
+    // Skydive, the ChatGPT app, Apple's speech service (Skydive's own voice input runs through
+    // corespeechd, owner field test), recorders, dictation apps and unnamed daemons never do.
     mic = [InputActivity.Entry(object:1,pid:4242,bundle:"com.openai.sky.dive",capturing:true),
-           InputActivity.Entry(object:2,pid:5151,bundle:"com.openai.chat",capturing:true)]
-    precondition(always.automaticAllowed() && always.micBlocker == nil)
-    // A process that only claims an OpenAI bundle identifier is not exempt (SV-05).
-    mic! += [InputActivity.Entry(object:4,pid:999_998,bundle:"com.openai.impostor",capturing:true)]
-    precondition(!always.automaticAllowed() && always.micBlockerBundle == "com.openai.impostor")
-    mic!.removeLast()
-    precondition(always.automaticAllowed())
+           InputActivity.Entry(object:2,pid:5151,bundle:"com.openai.chat",capturing:true),
+           InputActivity.Entry(object:5,pid:5152,bundle:"com.apple.corespeechd",capturing:true),
+           InputActivity.Entry(object:6,pid:5153,bundle:"com.obsproject.obs-studio",capturing:true),
+           InputActivity.Entry(object:7,pid:5154,bundle:"",capturing:true)]
+    precondition(always.automaticAllowed() && always.micBlocker == nil,"only calls pause")
     mic! += [InputActivity.Entry(object:3,pid:999_999,bundle:"us.zoom.xos",capturing:true)]
-    precondition(!always.automaticAllowed() && always.micMessage == "Automatic speech paused: us.zoom.xos is using the microphone")
+    precondition(!always.automaticAllowed() && always.micMessage == "Automatic speech paused: Zoom is using the microphone")
+    precondition(always.micBlockerBundle == "us.zoom.xos")
     // A call that starts while automatic audio is pending stops it.
     always.playback(.queued(Utterance(id:1,text:"Answer.",uuid:nil,automatic:true)))
     always.input.changed()
     precondition(host.log.last == "hush")
-    always.allowMicAnyway(shown:"us.zoom.xos")
+    always.allowMicAnyway(shown:"Zoom")
     precondition(always.automaticAllowed())
-    // Process API unavailable: any running input counts.
+    // Astra 4: the allowance covers that call process only. A call in a browser (Google Meet in
+    // Chrome's helper process) still pauses, and so does a new Zoom process.
+    mic! += [InputActivity.Entry(object:8,pid:999_998,bundle:"com.google.Chrome.helper",capturing:true)]
+    precondition(!always.automaticAllowed() && always.micBlocker == "Google Chrome")
+    mic!.removeLast()
+    precondition(always.automaticAllowed())
+    mic![mic!.count-1] = InputActivity.Entry(object:9,pid:999_997,bundle:"us.zoom.xos",capturing:true)
+    precondition(!always.automaticAllowed() && always.micBlocker == "Zoom","a new call process pauses again")
+    mic!.removeLast()
+    // Process objects unreadable even by a fresh read: nothing can be named, so nothing pauses
+    // (round 2 verification: an open browser and a running input are not a call).
     let strict = AlwaysOn(settings:settings,archive:archive)
     strict.output = {output}
     strict.micEntries = {nil}
-    strict.inputRunning = {true}
-    precondition(!strict.automaticAllowed() && strict.micBlocker == "Another app")
-    strict.inputRunning = {false}
-    precondition(strict.automaticAllowed())
+    precondition(strict.automaticAllowed() && strict.micBlocker == nil && strict.callDetection == "unavailable")
+    // Listeners not ready yet (no snapshot): a fresh one-time read decides.
+    strict.micSnapshot = {nil}
+    strict.micReadNow = {[InputActivity.Entry(object:5,pid:5152,bundle:"com.apple.corespeechd",capturing:true)]}
+    precondition(strict.automaticAllowed(),"a fresh read that shows only Skydive's speech service")
+    strict.micReadNow = {[InputActivity.Entry(object:4,pid:999_995,bundle:"com.apple.FaceTime",capturing:true)]}
+    precondition(!strict.automaticAllowed() && strict.micBlocker == "FaceTime")
     mic = []
-    precondition(MicGuard.blocker(snapshot:.init(entries:[InputActivity.Entry(object:9,pid:getpid(),bundle:"x",capturing:true)],complete:true),
-                                  inputRunning:{true},excluding:[],name:{$0.bundle}) == nil)
+    precondition(MicGuard.blocker(snapshot:.init(entries:[InputActivity.Entry(object:9,pid:getpid(),bundle:"us.zoom.xos",capturing:true)],complete:true),
+                                  readNow:{nil},identity:{SkydiveProcess(pid:$0,started:0)}) == nil,"never this app")
 
     // Suspension: no probe while locked; unlock restores after the debounce.
     always.suspend()
@@ -478,7 +500,7 @@ func micGuardSpeechTests() {
         func pause(_ value:Bool) {}
         func seek(_ seconds:Int) throws {}
         func stop() {stops += 1}
-        func enqueue(_ samples:[Float],last:Bool,finished:@escaping ()->Void) throws {received += samples}
+        func enqueue(_ samples:[Float],last:Bool,finished:@escaping (Bool)->Void) throws {received += samples}
     }
     var call = false
     let allowed = {!call}
@@ -562,9 +584,16 @@ func topicTests() throws {
     precondition(BubbleReader.parseMarked("T0pic; Trip\nVoice note: Pack light. End note.") == .init(answer:"Pack light.",topic:"Trip"))
     // Empty topic: the answer stays, no topic.
     precondition(BubbleReader.parseMarked("Topic:\nVoice reply: Yes. End reply.") == .init(answer:"Yes.",topic:nil))
-    // Topic on the same line or wrapped over two lines: not the grammar, stays silent.
+    // Topic on the same line: not the grammar, stays silent. A label wrapped over two lines
+    // is still a topic (Neon core 7: the answer was dropped); three lines are not.
     precondition(BubbleReader.parseMarked("Topic: Weather. Voice reply: It will rain. End reply.") == nil)
-    precondition(BubbleReader.parseMarked("Topic: A long\ntopic line\nVoice reply: Yes. End reply.") == nil)
+    precondition(BubbleReader.parseMarked("Topic: A long\ntopic line\nVoice reply: Yes. End reply.") == .init(answer:"Yes.",topic:"A long topic line"))
+    precondition(BubbleReader.parseMarked("Topic: A\nlong\ntopic\nVoice reply: Yes. End reply.") == nil)
+    // Dates and year ranges are not codes; long digit runs still are.
+    precondition(BubbleReader.parse("Voice reply: The season runs 2025-2026. End reply.") == "The season runs 2025-2026.")
+    precondition(BubbleReader.parse("Voice reply: It ships on 2026-12-16. End reply.") == "It ships on 2026-12-16.")
+    precondition(BubbleReader.parse("Voice reply: Your code is 482913. End reply.") == nil)
+    precondition(BubbleReader.parse("Voice reply: Call 555-123-4567. End reply.") == nil)
     // "Topic:" inside the markers is ordinary answer text.
     precondition(BubbleReader.parseMarked("Voice reply: Topic: Weather. It rains. End reply.") == .init(answer:"Topic: Weather. It rains.",topic:nil))
     precondition(BubbleReader.parseMarked("[[Topic: Weather.]]") == .init(answer:"Topic: Weather.",topic:nil))
@@ -605,7 +634,7 @@ func observerTests() {
     enum Script {case blank, note(String)}
     func observer(_ frames:[Script],repeatLast:Bool = true)->(SetupObserver,()->Int) {
         var index = 0
-        let o = SetupObserver(scan:{ _,_ in
+        let o = SetupObserver(scan:{ _,_,_ in
             let step = frames[min(index,frames.count-1)]
             index += 1
             switch step {
@@ -649,7 +678,7 @@ func observerTests() {
     func gapThenNote(skydiveRunning:Bool)->SetupObserver {
         // Five checks with no overlay (or no Skydive), then the finished note.
         var checks = 0
-        return SetupObserver(scan:{ _,_ in
+        return SetupObserver(scan:{ _,_,_ in
             checks += 1
             if checks <= 5 {throw CaptureIssue.noWindow}
             return Frame(ids:[1],replies:["Four."],regionCount:1)
@@ -667,7 +696,7 @@ func observerTests() {
         precondition(events == [.found(answer:"Four.",topic:nil)],"a complete note after a verified gap is new (skydive running: \(running))")
     }
     // An unmarked overlay seen during the session makes a timeout read as the marker.
-    let adapter = SetupObserverAdapter(observer:SetupObserver(scan:{ _,_ in Frame(ids:[1],regionCount:1)},skydive:{4242}),timeout:0.6)
+    let adapter = SetupObserverAdapter(observer:SetupObserver(scan:{ _,_,_ in Frame(ids:[1],regionCount:1)},skydive:{4242}),timeout:0.6)
     var problems:[TryItProblem?] = [], active:[Bool] = []
     adapter.activityChanged = {active.append($0)}
     adapter.start(onAnswer:{_ in},onTimeout:{problems.append($0)})
@@ -688,45 +717,64 @@ func micAllowListTests() {
     let output = OutputInfo(uid:"HEADPHONES-UID",name:"Headphones",kind:.headphones)
     settings.approve(output)
     always.output = {output}
-    let obs = InputActivity.Entry(object:1,pid:777_001,bundle:"com.obsproject.obs-studio",capturing:true)
+    // Signing teams as the code signature would report them.
+    var teams:[pid_t:String] = [777_001:"TEAMS-TEAM",777_002:"ZOOM-TEAM",777_003:"IMPOSTOR"]
+    always.team = {teams[$0]}
+    let teamsCall = InputActivity.Entry(object:1,pid:777_001,bundle:"com.microsoft.teams2",capturing:true)
     let zoom = InputActivity.Entry(object:2,pid:777_002,bundle:"us.zoom.xos",capturing:true)
-    var mic:[InputActivity.Entry] = [obs]
+    var mic:[InputActivity.Entry] = [teamsCall]
     always.micEntries = {mic}
     // Not allowed yet: paused, with both actions offered.
-    precondition(!always.automaticAllowed() && always.micBlockerBundle == "com.obsproject.obs-studio")
+    precondition(!always.automaticAllowed() && always.micBlockerBundle == "com.microsoft.teams2")
     var state = ServiceState(mode:.automatic)
     always.annotate(&state)
     precondition(state.label == "Automatic speech paused" && state.action == .allowMic && state.micAlways)
-    precondition(state.actionTitle == "Allow anyway for this session" && state.explanation.hasSuffix("is using the microphone."))
-    precondition(state.micBundle == "com.obsproject.obs-studio")
-    // REV-06: the row named OBS, but Zoom took the mic before the click: nothing is allowed,
+    precondition(state.actionTitle == "Allow anyway for this session" && state.explanation == "Microsoft Teams is using the microphone.")
+    precondition(state.micBundle == "com.microsoft.teams2")
+    // REV-06: the row named Teams, but Zoom took the mic before the click: nothing is allowed,
     // and the controls now name Zoom.
     mic = [zoom]
     always.alwaysAllowMic(bundle:state.micBundle)
     precondition(settings.micAllowed.isEmpty && always.micBlockerBundle == "us.zoom.xos","a stale row allows nothing")
-    mic = [obs]
-    // Always allow: stored by bundle identifier, speaks while OBS captures.
-    always.alwaysAllowMic(bundle:"com.obsproject.obs-studio")
-    precondition(settings.micAllowedBundles == ["com.obsproject.obs-studio"] && settings.micAllowed.count == 1)
-    precondition(defaults.stringArray(forKey:"autoStart.micAllowedApps") == ["com.obsproject.obs-studio"])
+    mic = [teamsCall]
+    // Always allow: stored by bundle identifier and signing team, speaks while Teams captures.
+    always.alwaysAllowMic(bundle:"com.microsoft.teams2")
+    precondition(settings.micAllowedBundles == ["com.microsoft.teams2"] && settings.micAllowed.count == 1)
+    precondition(defaults.stringArray(forKey:"autoStart.micAllowedApps") == ["com.microsoft.teams2"])
+    precondition(defaults.dictionary(forKey:GeneralSettings.micAllowedTeamsKey) as? [String:String] == ["com.microsoft.teams2":"TEAMS-TEAM"])
     precondition(always.automaticAllowed() && always.micBlocker == nil)
-    // A non-allowed app capturing at the same time still pauses.
-    mic = [obs,zoom]
+    // A process that only claims the identifier (another signing team) still pauses.
+    mic = [InputActivity.Entry(object:3,pid:777_003,bundle:"com.microsoft.teams2",capturing:true)]
+    precondition(!always.automaticAllowed() && always.micBlockerBundle == "com.microsoft.teams2","identifier alone is not enough")
+    // A call app not allowed, capturing at the same time, still pauses.
+    mic = [teamsCall,zoom]
     precondition(!always.automaticAllowed() && always.micBlockerBundle == "us.zoom.xos")
-    mic = [obs]
+    mic = [teamsCall]
     precondition(always.automaticAllowed())
     // The list survives a relaunch; Remove pauses again.
     let relaunched = GeneralSettings(defaults:defaults,login:FakeLogin())
-    precondition(relaunched.micAllowed.map(\.bundle) == ["com.obsproject.obs-studio"])
-    settings.removeMicApp("com.obsproject.obs-studio")
+    precondition(relaunched.micAllowed.map(\.bundle) == ["com.microsoft.teams2"])
+    settings.removeMicApp("com.microsoft.teams2")
     precondition(settings.micAllowed.isEmpty && !always.automaticAllowed() && always.micBlocker != nil)
-    // Unknown app (no process API): only the session allow is offered.
+    precondition(defaults.object(forKey:GeneralSettings.micAllowedTeamsKey) == nil)
+    // An entry saved by 1.0.0 (no team) keeps working, matched by bundle identifier alone, and
+    // one for a helper's identifier covers that helper. A non-call app on the old list changes nothing.
+    defaults.set(["com.obsproject.obs-studio","us.zoom.xos"],forKey:"autoStart.micAllowedApps")
+    defaults.set(["com.obsproject.obs-studio":"OBS","us.zoom.xos":"zoom.us"],forKey:"autoStart.micAllowedNames")
+    settings.reload()
+    mic = [zoom,InputActivity.Entry(object:4,pid:777_004,bundle:"us.zoom.xos.helper",capturing:true)]
+    teams[777_002] = "ANY"
+    precondition(always.automaticAllowed() && settings.micAllowed.count == 2,"1.0.0 entries keep working")
+    settings.removeMicApp("us.zoom.xos")
+    settings.removeMicApp("com.obsproject.obs-studio")
+    teams[777_002] = "ZOOM-TEAM"
+    // No process API (two call apps running): nothing can be named, so nothing pauses, and
+    // "Always allow" for an unnamed app adds nothing (round 2 verification).
     always.micEntries = {nil}
-    always.inputRunning = {true}
-    precondition(!always.automaticAllowed() && always.micBlockerBundle.isEmpty)
+    precondition(always.automaticAllowed() && always.micBlocker == nil && always.callDetection == "unavailable")
     var unknown = ServiceState(mode:.automatic)
     always.annotate(&unknown)
-    precondition(unknown.action == .allowMic && !unknown.micAlways)
+    precondition(unknown.action != .allowMic)
     always.alwaysAllowMic(bundle:"")
     precondition(settings.micAllowed.isEmpty)
 
@@ -735,44 +783,38 @@ func micAllowListTests() {
     // does), then the microphone changes hands before the click.
     let display = Display()
     always.connect(display)
-    // A session allow belongs to the running Skydive process.
     always.watcher.find = {SkydiveProcess(pid:4242,started:77)}
     always.watcher.refresh()
     var refreshed = 0
     always.host.refresh = {refreshed += 1}
     always.micEntries = {mic}
-    mic = [obs]
+    mic = [teamsCall]
     _ = always.automaticAllowed()
     var drawn = ServiceState(mode:.automatic)
     always.annotate(&drawn)
     display.service = drawn
     let allowAlways = display.allowMicAlwaysAction(for:display.service)
     let allowSession = display.primaryAction(for:display.service)
-    precondition(drawn.action == .allowMic && drawn.micBundle == "com.obsproject.obs-studio")
+    precondition(drawn.action == .allowMic && drawn.micBundle == "com.microsoft.teams2")
     mic = [zoom]
     _ = always.automaticAllowed()
     var now = ServiceState(mode:.automatic)
     always.annotate(&now)
     display.service = now // the newer state is what Settings shows next
     allowAlways()
-    precondition(settings.micAllowed.isEmpty && always.micBlockerBundle == "us.zoom.xos","Always allow drawn for OBS never allows Zoom")
+    precondition(settings.micAllowed.isEmpty && always.micBlockerBundle == "us.zoom.xos","Always allow drawn for Teams never allows Zoom")
     allowSession()
-    precondition(!always.automaticAllowed() && always.micBlockerBundle == "us.zoom.xos","Allow anyway drawn for OBS never lets Zoom through")
+    precondition(!always.automaticAllowed() && always.micBlockerBundle == "us.zoom.xos","Allow anyway drawn for Teams never lets Zoom through")
     // Drawn for the app that is still capturing: both work.
     display.allowMicAlwaysAction(for:display.service)()
     precondition(settings.micAllowedBundles == ["us.zoom.xos"] && always.automaticAllowed())
     settings.removeMicApp("us.zoom.xos")
     display.primaryAction(for:display.service)()
-    precondition(always.automaticAllowed(),"the session allow for the app it named")
+    precondition(always.automaticAllowed(),"the session allow for the call it named")
     precondition(refreshed > 0)
-    print("PASS mic allowlist: allowed app speaks, other app still pauses, remove pauses again, relaunch keeps the list, Settings buttons act on the app they named (INS-02)")
+    print("PASS mic allowlist: allowed call app speaks (bundle and signing team), 1.0.0 entries kept, other call app still pauses, remove pauses again, relaunch keeps the list, Settings buttons act on the app they named (INS-02)")
 }
 
-// Output approval edge cases through the controller and the real settings callbacks:
-// a route change between drawing the question and the click (SV-04), Remove in
-// Settings > Playback while live (Neon A5), automatic start turned off while live and
-// Open at login before setup (SV-07), unlock on a different approved output (SV-02),
-// and a session started by hand before Skydive opened (Neon A11).
 @MainActor
 func approvalTests() {
     let (defaults,cleanup) = scratchDefaults()
@@ -1016,8 +1058,8 @@ func callGuardTests() {
     let output = OutputInfo(uid:"HP",name:"Headphones",kind:.headphones)
     settings.approve(output)
     always.output = {output}
-    var running = false
-    always.inputRunning = {running}
+    // Process objects that cannot be read now either.
+    always.micReadNow = {nil}
     var log:[String] = []
     always.host = AlwaysOn.Host(monitoring:{(true,true)},stopAutomaticSpeech:{log.append("hush")})
     always.install()
@@ -1039,20 +1081,25 @@ func callGuardTests() {
     precondition(always.micBlocker == nil && always.automaticAllowed())
     settings.removeMicApp("us.zoom.xos")
     precondition(always.micBlocker != nil)
-    // An incomplete snapshot (one process unreadable) is not trusted: any running
-    // input pauses, even though the readable entries look clear.
+    // An incomplete snapshot (one process unreadable) is not trusted for "no call", but with
+    // nothing readable now either nothing can be named: no pause, shown as unavailable.
     input.simulate([],failures:1)
-    running = true
-    precondition(!always.automaticAllowed() && always.micBlocker == "Another app")
+    precondition(always.automaticAllowed() && always.callDetection == "unavailable")
+    // A fresh one-time read that works decides: a call app capturing pauses, only Skydive's
+    // speech service does not.
+    always.micReadNow = {[InputActivity.Entry(object:6,pid:999_989,bundle:"us.zoom.xos",capturing:true)]}
+    precondition(!always.automaticAllowed() && always.micBlocker == "Zoom" && always.callDetection == "on")
+    always.micReadNow = {[InputActivity.Entry(object:5,pid:5152,bundle:"com.apple.corespeechd",capturing:true)]}
+    precondition(always.automaticAllowed() && always.micBlocker == nil,"a fresh read clears it")
+    always.micReadNow = {nil}
     input.simulate([],listRead:false)
-    precondition(!always.automaticAllowed())
-    running = false
-    precondition(always.automaticAllowed())
+    precondition(always.automaticAllowed() && always.callDetection == "unavailable")
     input.simulate([])
-    precondition(always.automaticAllowed())
+    precondition(always.automaticAllowed() && always.callDetection == "on")
     precondition(InputActivity.complete(installed:true,listRead:true,failures:0) && !InputActivity.complete(installed:true,listRead:true,failures:2))
-    // An entry whose pid could not be attributed still counts as capturing.
-    precondition(InputActivity.other([InputActivity.Entry(object:9,pid:-1,bundle:"",capturing:true)],excluding:[]) != nil)
+    // A capturing process without a bundle identifier (a daemon, a command-line tool) is not a call.
+    precondition(MicGuard.blocker(snapshot:.init(entries:[InputActivity.Entry(object:9,pid:999_994,bundle:"",capturing:true)],complete:true),
+                                  readNow:{nil},identity:{SkydiveProcess(pid:$0,started:0)}) == nil)
     // Suspension stops the listeners; Try it starts them on its own.
     always.suspend()
     precondition(!input.active)
@@ -1065,30 +1112,37 @@ func callGuardTests() {
     precondition(!input.active)
 
     // REV-05: a capture the snapshot could read counts even when another process could
-    // not be read, with no input device running in the fallback (a meeting app on a
-    // non-default microphone).
+    // not be read and nothing is readable now (a meeting app on a non-default microphone).
     always.monitoringChanged(true)
-    running = false
     input.simulate([InputActivity.Entry(object:8,pid:999_996,bundle:"us.zoom.xos",capturing:true)],failures:1)
     precondition(input.state?.complete == false && input.state?.entries.count == 1,"complete and entries come from one snapshot")
     precondition(!always.automaticAllowed() && always.micBlockerBundle == "us.zoom.xos","a known capture in a partial snapshot blocks")
     input.simulate([InputActivity.Entry(object:8,pid:999_996,bundle:"us.zoom.xos",capturing:false)],failures:1)
-    precondition(always.automaticAllowed(),"nothing known and no input running")
-    // An empty bundle identifier never matches the allowed list (Neon P1a-5).
-    precondition(InputActivity.other([InputActivity.Entry(object:9,pid:999_995,bundle:"",capturing:true)],excluding:[],allowed:[""]) != nil)
-    // The exemption needs OpenAI's team and one of the Skydive or ChatGPT identifiers.
-    var requirement:SecRequirement?
-    precondition(SecRequirementCreateWithString(MicGuard.openAIRequirement as CFString,[],&requirement) == errSecSuccess)
-    precondition(MicGuard.openAIRequirement.contains("identifier \"com.openai.sky.dive\"") && MicGuard.openAIRequirement.contains("2DC432GLL2"))
-    precondition(!MicGuard.openAI(getpid()),"this test process is not exempt")
-    _ = MicGuard.anyInputRunning() // the all-devices fallback reads this Mac's devices
+    precondition(always.automaticAllowed(),"nothing known")
+    // An empty bundle identifier never matches the allowed list or the call list (Neon P1a-5).
+    precondition(CallApps.app(for:"") == nil && !settings.micAllows(bundle:"",team:{nil}))
+    // The call list: calls, meetings and browsers pause; Skydive, ChatGPT, Apple's speech
+    // services, Siri, recorders, streamers and dictation apps never do.
+    for call in ["us.zoom.xos","com.apple.FaceTime","com.apple.avconferenced","com.apple.mobilephone","com.microsoft.teams2",
+                 "com.google.Chrome.helper","com.google.Chrome","com.apple.WebKit.GPU","com.tinyspeck.slackmacgap.helper",
+                 "com.hnc.Discord","net.whatsapp.WhatsApp","org.whispersystems.signal-desktop","US.ZOOM.XOS"] {
+        precondition(CallApps.app(for:call) != nil,call)
+    }
+    for other in ["com.openai.sky.dive","com.openai.sky.dive.agent","com.openai.chat","com.openai.codex","com.apple.corespeechd",
+                  "com.apple.SpeechRecognitionCore.speechrecognitiond","com.apple.Siri","com.apple.assistantd","com.apple.DictationIM",
+                  "com.obsproject.obs-studio","com.superduper.superwhisper","com.example.dictation","com.electron.wispr-flow",
+                  "com.apple.screencaptureui","us.zoom.xosx","com.google.Chromium"] {
+        precondition(CallApps.app(for:other) == nil,other)
+    }
+    precondition(Set(CallApps.all.flatMap(\.ids).map {$0.lowercased()}).count == CallApps.all.flatMap(\.ids).count,"each identifier listed once")
+    _ = MicGuard.anyInputRunning() // the install gate's device fallback (U52) reads this Mac's devices
 
     // Neon P1a-4: stopping on purpose (watch only, off, guard switched off and on while not
-    // live) never shows a microphone pause, even with an input running nobody can name.
-    running = true
+    // live) never shows a microphone pause, even with a call the fresh read names.
+    always.micReadNow = {[InputActivity.Entry(object:6,pid:999_988,bundle:"us.zoom.xos",capturing:true)]}
     input.simulate([],failures:1)
     input.changed()
-    precondition(always.micBlocker == "Another app","live: the conservative fallback pauses")
+    precondition(always.micBlocker == "Zoom","live: the fresh read names the call")
     always.monitoringChanged(true,watching:true)
     input.changed() // a late report after the teardown
     precondition(always.micBlocker == nil && !input.active,"the watch alone shows no pause")
@@ -1101,14 +1155,14 @@ func callGuardTests() {
     // stops the listeners and the fallback check too.
     always.monitoringChanged(true)
     input.simulate([],failures:1)
-    running = false
+    always.micReadNow = {nil}
     always.playback(.queued(Utterance(id:40,text:"Answer.",uuid:nil,automatic:true)))
     precondition(input.active && always.fallbackRunning,"an incomplete snapshot during automatic audio: the fallback check runs")
     always.monitoringChanged(false)
     precondition(!input.active && !always.fallbackRunning && !always.automaticAudio,"stopping monitoring stops listening")
     always.playback(.ended(Utterance(id:40,text:"Answer.",uuid:nil,automatic:true),audible:false))
     always.watcher.stop()
-    print("PASS call guard: listeners only while live, in Try it or during automatic audio, Settings changes apply at once, known captures count in partial snapshots, fallbacks read every input, identity-pinned exemption, no blocker while stopped")
+    print("PASS call guard: listeners only while live, in Try it or during automatic audio, Settings changes apply at once, known captures count in partial snapshots, nothing unnamed pauses, identity-pinned exemption, no blocker while stopped")
 }
 
 /// Core Audio's process objects as the call guard sees them, with failures on demand.
@@ -1120,6 +1174,9 @@ final class FakeProcesses:@unchecked Sendable {
     private var _inputAddFails = Set<AudioObjectID>()
     private var _capturing:[AudioObjectID:Bool] = [:]
     private var _pids:[AudioObjectID:pid_t] = [:]
+    private var _bundle = "com.example.recorder"
+    /// The bundle identifier every process reports (a recorder, not a call app, unless set).
+    var bundleID:String {get {lock.withLock {_bundle}} set {lock.withLock {_bundle = newValue}}}
     private var listBlock:AudioObjectPropertyListenerBlock?
     private var inputBlocks:[AudioObjectID:AudioObjectPropertyListenerBlock] = [:]
     private var queue:DispatchQueue?
@@ -1129,6 +1186,8 @@ final class FakeProcesses:@unchecked Sendable {
     var inputAddFails:Set<AudioObjectID> {get {lock.withLock {_inputAddFails}} set {lock.withLock {_inputAddFails = newValue}}}
     func process(_ object:AudioObjectID,pid:pid_t,capturing:Bool) {lock.withLock {_pids[object] = pid;_capturing[object] = capturing}}
     func capture(_ object:AudioObjectID,_ on:Bool) {lock.withLock {_capturing[object] = on}}
+    /// The process's input state can no longer be read (a Core Audio error).
+    func captureUnreadable(_ object:AudioObjectID) {lock.withLock {_capturing[object] = nil}}
     var listInstalled:Bool {lock.withLock {listBlock != nil}}
     /// Core Audio reporting a list change or a process's input change, on the guard's queue.
     func listChanged() {
@@ -1162,7 +1221,7 @@ final class FakeProcesses:@unchecked Sendable {
             removeInputListener: { [self] object,_,_ in lock.withLock {inputBlocks[object] = nil}},
             capturing: { [self] object in lock.withLock {_capturing[object]}},
             pid: { [self] object in lock.withLock {_pids[object]}},
-            bundle: {_ in "com.example.recorder"})
+            bundle: { [self] _ in lock.withLock {_bundle}})
     }
 }
 
@@ -1199,16 +1258,41 @@ func callGuardFailureTests() {
     settle(input)
     precondition(!fake.listInstalled && input.state == nil)
 
-    // Retries stop after the last delay (no endless polling), and the next list change
-    // tries again.
+    // Neon audio 6: without a list listener no list change can ever restart the attempts, so
+    // after the growing delays it keeps trying at a slow pace while the guard listens, and
+    // installs once Core Audio lets it. Stopping ends the attempts.
     let stubborn = FakeProcesses()
     stubborn.listAddFailures = 100
-    let quiet = InputActivity(api:stubborn.api,retryDelays:[0.02,0.02])
+    let quiet = InputActivity(api:stubborn.api,retryDelays:[0.02,0.02],keepTrying:0.1)
     quiet.start()
-    settle(quiet,0.3)
-    precondition(stubborn.listAdds == 3 && quiet.state == nil,"one install and two retries, then it waits: \(stubborn.listAdds)")
+    settle(quiet,0.08)
+    precondition(stubborn.listAdds == 3 && quiet.state == nil,"one install and two retries, then the slow pace: \(stubborn.listAdds)")
+    settle(quiet,0.35)
+    precondition(stubborn.listAdds >= 5 && quiet.state == nil,"still trying: \(stubborn.listAdds)")
+    stubborn.listAddFailures = 0
+    waited = 0
+    while quiet.state == nil && waited < 2 {settle(quiet);waited += 0.05}
+    precondition(quiet.state?.complete == true,"installed on a later attempt")
     quiet.stop()
     settle(quiet)
+    let adds = stubborn.listAdds
+    settle(quiet,0.3)
+    precondition(stubborn.listAdds == adds && !stubborn.listInstalled,"stopping ends the attempts")
+    // A change queued before stop() is never delivered as a fresh blocker.
+    var late = 0
+    let ending = FakeProcesses()
+    ending.objects = [14]
+    ending.process(14,pid:9014,capturing:false)
+    let endingInput = InputActivity(api:ending.api,retryDelays:[60])
+    endingInput.start()
+    settle(endingInput)
+    endingInput.changed = {late += 1}
+    ending.capture(14,true)
+    ending.inputChanged(14)
+    endingInput.flush()
+    endingInput.stop()
+    spin(0.1)
+    precondition(late == 0,"no change after stop: \(late)")
 
     // INS-04: process 11's listener cannot be installed, but its capture flag can be read:
     // it counts (incomplete snapshot). When it leaves the list it leaves the snapshot, even
@@ -1270,13 +1354,17 @@ func callGuardFailureTests() {
     listed = nil
     precondition(MicGuard.anyInputRunning(reader),"an unreadable device list counts")
 
-    // Opus round 3: only Skydive's own process is exempt; ChatGPT's or Codex's voice input,
-    // and Skydive's sandboxed helper (no audio-input entitlement), are not.
-    precondition(MicGuard.openAIIdentifiers == ["com.openai.sky.dive"])
-    for other in ["com.openai.codex","com.openai.chat","com.openai.sky.dive.agent"] {
-        precondition(!MicGuard.openAIRequirement.contains("\"\(other)\""),other)
-    }
-    print("PASS call guard failures: listener installs retried and bounded, departed processes leave the snapshot, late callbacks ignored, unreadable devices count, only Skydive exempt")
+    // Neon core 9: a headset or dock with a microphone reports running while Skydive Voice only
+    // plays on it. That device counts only while one of its input streams is active.
+    var active:Bool? = false
+    let duplex = MicGuard.DeviceReader(devices:{[5]},inputStreams:{_ in 1},running:{_ in true},inputActive:{_ in active})
+    precondition(!MicGuard.anyInputRunning(duplex,own:5),"Skydive Voice's own output on a headset")
+    precondition(MicGuard.anyInputRunning(duplex,own:0) && MicGuard.anyInputRunning(duplex,own:6),"another device, or none of ours")
+    active = true
+    precondition(MicGuard.anyInputRunning(duplex,own:5),"the headset's microphone in use")
+    active = nil
+    precondition(MicGuard.anyInputRunning(duplex,own:5),"an input state that cannot be read counts")
+    print("PASS call guard failures: listener installs retried and bounded, departed processes leave the snapshot, late callbacks ignored, unreadable devices count, own output on a headset ignored")
 }
 
 // SV-13, Neon A8: a warm automatic worker unloads five minutes after the overlay goes
@@ -1372,6 +1460,9 @@ func alwaysOnTests() throws {
     callGuardFailureTests()
     micAllowListTests()
     micGuardSpeechTests()
+    try lastNoteTests()
+    try troubleshootingRemovalTests()
+    try audioRepairTests()
     staleNoteTests()
     standbyLifetimeTests()
     try topicTests()

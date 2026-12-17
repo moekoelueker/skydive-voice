@@ -4,14 +4,17 @@ import SwiftUI
 
 /// The guide's Try it step watches for one real marked answer through this. The
 /// implementation must be user-initiated and foreground-only: a silent baseline, then
-/// exactly one callback on the main queue (the first newly recognized marked answer,
+/// exactly one final callback on the main queue (the first newly recognized marked answer,
 /// or the timeout), no automatic mode, no speech of its own, and full teardown on
-/// cancel or timeout. `onTimeout` carries the reason when the observer knows it (Screen
-/// Recording stopped working); nil means nothing came, and the guide finds out why.
-/// The live implementation is SetupObserverAdapter (SetupObserver.swift).
+/// cancel or timeout. `onUnmarked` may come once before that, while the watch goes on: an
+/// answer without the marker stayed on screen for a few seconds. `onTimeout` carries the
+/// reason when the observer knows it (Screen Recording stopped working); nil means nothing
+/// came, and the guide finds out why. The live implementation is SetupObserverAdapter
+/// (SetupObserver.swift).
 @MainActor
 protocol SetupObserving: AnyObject {
-    func start(onAnswer: @escaping (String) -> Void, onTimeout: @escaping (TryItProblem?) -> Void)
+    func start(onAnswer: @escaping (String) -> Void, onUnmarked: @escaping () -> Void,
+               onTimeout: @escaping (TryItProblem?) -> Void)
     func cancel()
 }
 
@@ -40,8 +43,12 @@ final class SetupGuideModel: ObservableObject {
             }
         }
     }
+    /// Try it's states. `heard` is "Answer seen": the marked answer was recognized. `spoken` is
+    /// "Voice confirmed": its audio really played on the output (Speech's audible event, or the
+    /// person's "I heard it" when playback could not be confirmed). `unmarked`: still listening,
+    /// but an answer without the marker stayed on screen, so the step already says why.
     enum TryIt: Equatable {
-        case idle, watching
+        case idle, watching, unmarked
         case heard(String, spoken: Bool)
         case problem(TryItProblem)
     }
@@ -56,20 +63,70 @@ final class SetupGuideModel: ObservableObject {
         let tryIt: Bool
     }
 
-    /// Skip closes the guide without completing it. It stays closed at launch after that.
+    /// Finish later closes the guide without completing it. It stays closed at launch after that.
     static let dismissedKey = "setup.dismissed"
+    /// ScreenCaptureKit listed the screen for this app in an earlier run of the Permission step:
+    /// the switch was on. Still off after the relaunch, that points to an older copy's switch.
+    static let screenSeenKey = "setup.screenSeenOn"
     /// Decided once on the first 1.0 launch: this Mac ran 0.4 before.
     static let upgradingKey = "setup.upgradingFrom04"
     /// Preferences only 0.4 wrote.
     static let legacyKeys = ["speed", "appearance", "shortcuts", "welcomed"]
 
+    /// The Permission step, worked out from the checks below (access).
+    enum Access: Equatable {
+        /// Not asked yet: the Allow button.
+        case notAsked
+        /// Asked in this run: the step checks by itself while it is on screen.
+        case waiting
+        /// macOS lists the screen for this app, but this run only sees it after a relaunch.
+        case relaunchNeeded
+        /// Asked in an earlier run and still off after the relaunch: most likely the switch in
+        /// System Settings belongs to an older copy (another signature), so the step offers a reset.
+        case stale
+        case granted
+    }
+    /// What "Check again" or the reset found, shown under the step's buttons.
+    enum CheckResult: Equatable { case on, onAfterRelaunch, stillOff, resetDone, resetFailed }
+
     @Published private(set) var step: Step = .welcome
     @Published var permission = false
+    /// Asked macOS for Screen Recording in this run of the app.
     @Published var askedPermission = false
+    /// Asked in an earlier run (SetupState.screenAskedKey): the relaunch has happened since.
+    @Published var askedEarlier = false
+    /// The switch was seen on in an earlier run (screenSeenKey). With access still off, the reset
+    /// is the step's main action; without it, turning the switch on in System Settings is.
+    @Published var seenEarlier = false
+    /// ScreenCaptureKit lists the screen while the preflight still says no.
+    @Published var probeGranted = false
+    /// "Check again" is running: the button reads "Checking…" for a moment.
+    @Published var checking = false
+    @Published var checkResult: CheckResult?
+    @Published var resetting = false
+    var access: Access {
+        if permission { return .granted }
+        if probeGranted { return .relaunchNeeded }
+        if askedPermission { return .waiting }
+        if askedEarlier { return .stale }
+        return .notAsked
+    }
+    /// Access arrived while the Permission step was on screen: the next tick moves on, after a
+    /// second of "Screen Recording is on".
+    private(set) var advancePending = false
+    private var probeInFlight = false
+    private var probeTicks = 0
     @Published var copied = false
     @Published var tested = false
     @Published var tryIt: TryIt = .idle
+    /// Try it watches now (no answer yet, with or without an unmarked one on screen).
+    var listening: Bool { tryIt == .watching || tryIt == .unmarked }
     @Published private(set) var pendingPlay: GuidePlay?
+    /// A Try it answer whose playback ended without confirmed audio (failed, cut off, or audio the
+    /// app could not confirm): the step offers "I heard it" for exactly that request and output.
+    @Published private(set) var unconfirmedPlay: GuidePlay?
+    /// The output Try it's answer last played on, for "Voice confirmed".
+    @Published private(set) var playedOn: OutputInfo?
     /// The Try it answer that is playing without a click, until it ends.
     private(set) var automaticTicket: Int?
     /// The output the Try it button names, refreshed while the guide is on screen.
@@ -87,6 +144,7 @@ final class SetupGuideModel: ObservableObject {
     @Published private var historyChoice: Choice?
     @Published private var loginChoice: Choice?
     @Published private var autoSpeakChoice: Choice?
+    @Published private var updatesChoice: Choice?
     private static func current(_ choice: Choice?, _ revision: Int) -> Choice? {
         guard let choice, choice.revision == revision else { return nil }
         return choice
@@ -106,6 +164,12 @@ final class SetupGuideModel: ObservableObject {
         get { Self.current(autoSpeakChoice, general.autoStartRevision)?.value ?? general.autoStart }
         set { autoSpeakChoice = Choice(value: newValue, revision: general.autoStartRevision) }
     }
+    /// Install updates automatically, as the Done screen shows it: on only while daily checks
+    /// are on too (U28).
+    var installUpdates: Bool {
+        get { Self.current(updatesChoice, general.updatesRevision)?.value ?? (general.checkDaily && general.installUpdates) }
+        set { updatesChoice = Choice(value: newValue, revision: general.updatesRevision) }
+    }
     private var generalChanges: AnyCancellable?
     let upgrading: Bool
     let needsMove: Bool
@@ -117,8 +181,16 @@ final class SetupGuideModel: ObservableObject {
     var output: () -> OutputInfo? = { OutputInfo.current() }
 
     var voiceReady: () -> Bool = { false }
-    var checkPermission: () -> Bool = { CGPreflightScreenCaptureAccess() }
+    var checkPermission: () -> Bool = { ScreenAccess.preflight() }
     var askPermission: () -> Bool = { CGRequestScreenCaptureAccess() }
+    /// A real ScreenCaptureKit query (ScreenAccess.probe), used only after asking in this run.
+    var probeAccess: () async -> Bool = { await ScreenAccess.probe() }
+    /// tccutil for this app only (ScreenAccess.reset); reports success on the main queue.
+    var resetAccess: (@escaping @MainActor (Bool) -> Void) -> Void = { ScreenAccess.reset($0) }
+    /// Privacy & Security > Screen & System Audio Recording.
+    var openSettings: () -> Void = { NSWorkspace.shared.open(Links.screenRecording) }
+    /// The least time "Checking…" stays on screen, so every click visibly does something.
+    var checkPause: Duration = .milliseconds(700)
     var copy: () -> Void = {}
     /// Plays the sample; returns its playback ticket, or nil when nothing started.
     var test: () -> Int? = { nil }
@@ -139,6 +211,8 @@ final class SetupGuideModel: ObservableObject {
     var diagnose: () -> TryItProblem = { .noOverlay }
     var move: () -> Void = {}
     var relaunch: () -> Void = {}
+    /// The Move step's Quit: the app delegate's quit, so an update never starts on the way out (U11).
+    var quit: () -> Void = { NSApp.terminate(nil) }
     /// Hides the window. Done and Skip both end here.
     var close: () -> Void = {}
     var didComplete: () -> Void = {}
@@ -151,11 +225,15 @@ final class SetupGuideModel: ObservableObject {
     var cancelPlay: (Int) -> Void = { _ in }
     var observer: SetupObserving?
     private let defaults: UserDefaults
+    /// This run of the app (SetupState.launch); tests pass their own to stand for a relaunch.
+    let launch: String
 
-    init(defaults: UserDefaults = SetupState.defaults, needsMove: Bool = false, general: GeneralSettings) {
+    init(defaults: UserDefaults = SetupState.defaults, needsMove: Bool = false, general: GeneralSettings,
+         launch: String = SetupState.launch) {
         self.defaults = defaults
         self.needsMove = needsMove
         self.general = general
+        self.launch = launch
         upgrading = Self.upgrading(defaults)
         loadChoices()
         // The Done screen shows Settings' changes as they happen.
@@ -170,6 +248,7 @@ final class SetupGuideModel: ObservableObject {
         historyChoice = nil
         loginChoice = nil
         autoSpeakChoice = nil
+        updatesChoice = nil
     }
 
     // MARK: Shared state
@@ -194,6 +273,13 @@ final class SetupGuideModel: ObservableObject {
         needsMove || (!defaults.bool(forKey: SetupState.completedKey) && !defaults.bool(forKey: dismissedKey))
     }
 
+    /// Opening the app again while it runs (Finder, Spotlight, macOS's Quit & Reopen after Screen
+    /// Recording, a second copy stepping aside) continues the guide while setup is unfinished and
+    /// not skipped, at the step it stopped. Settings only once setup is done or skipped.
+    static func reopensGuide(_ defaults: UserDefaults, needsMove: Bool) -> Bool {
+        opensAtLaunch(defaults, needsMove: needsMove)
+    }
+
     /// Updates start only from Applications, after setup is done or skipped, so no update
     /// prompt lands in the middle of setup.
     static func startsUpdates(_ defaults: UserDefaults, needsMove: Bool) -> Bool {
@@ -210,12 +296,18 @@ final class SetupGuideModel: ObservableObject {
     func begin(fromMenu: Bool = false) {
         permission = checkPermission()
         loadChoices()
+        // Asked in another run: the relaunch Screen Recording needs has happened since.
+        askedEarlier = defaults.string(forKey: SetupState.screenAskedKey).map { $0 != launch } ?? false
+        seenEarlier = defaults.bool(forKey: Self.screenSeenKey)
         if needsMove { show(.move); return }
         if completed { show(fromMenu ? .welcome : .done); return }
         // Reopened from the menu: the person is continuing setup, so an earlier Skip no
         // longer keeps it closed; a Screen Recording relaunch reopens it (REV-12, R16).
         if fromMenu { defaults.removeObject(forKey: Self.dismissedKey) }
         let saved = Step(rawValue: defaults.integer(forKey: SetupState.stepKey)) ?? .welcome
+        // Back from the relaunch Screen Recording asks for: with access on, the guide goes on to
+        // the next step; without it, the Permission step says what is still missing.
+        if saved == .permission && permission { show(.instructions); return }
         show(saved == .move ? .welcome : saved)
     }
 
@@ -223,8 +315,13 @@ final class SetupGuideModel: ObservableObject {
         // Leaving Try it, or coming back to it, starts from a clean slate: no earlier
         // recognized answer is shown again (REV-11).
         if (step == .tryIt) != (next == .tryIt) { clearTryIt(stopAudio: false) }
-        // Leaving a step drops any approval still waiting for its audio.
-        if next != step { pendingPlay = nil }
+        // Leaving a step drops any approval still waiting for its audio, and the Permission
+        // step's last check result and pending move.
+        if next != step {
+            pendingPlay = nil
+            checkResult = nil
+            advancePending = false
+        }
         step = needsMove ? .move : next
         shownOutput = output()
         if step != .move { defaults.set(step.rawValue, forKey: SetupState.stepKey) }
@@ -233,7 +330,7 @@ final class SetupGuideModel: ObservableObject {
     func next() { show(Step(rawValue: step.rawValue + 1) ?? .done) }
     func back() { show(Step(rawValue: max(Step.welcome.rawValue, step.rawValue - 1)) ?? .welcome) }
 
-    /// Skip, or the close button: remember it, keep `completed` false.
+    /// Finish later, or the close button: remember it, keep `completed` false.
     func dismiss() {
         clearTryIt(stopAudio: true)
         guard !needsMove else { close(); return }
@@ -246,7 +343,14 @@ final class SetupGuideModel: ObservableObject {
     /// stops it whenever the window is hidden, closed or minimized).
     func tick() {
         switch step {
-        case .permission: refreshPermission()
+        case .permission:
+            // Access arrived on the last check: move on now, a second later.
+            if advancePending && permission { advancePending = false; next(); return }
+            refreshPermission()
+            // Every other second, ScreenCaptureKit too: it can see a switch turned on since
+            // launch even where the preflight only changes after a relaunch.
+            probeTicks += 1
+            if probeTicks % 2 == 1 { probe() }
         case .voice: refreshVoice()
         case .test: refreshOutput()
         case .tryIt: refreshPermission(); refreshOutput()
@@ -287,13 +391,17 @@ final class SetupGuideModel: ObservableObject {
         let history = Self.current(historyChoice, general.historyRevision)?.value
         let login = Self.current(loginChoice, general.loginRevision)?.value
         let autoSpeak = Self.current(autoSpeakChoice, general.autoStartRevision)?.value
+        let updates = Self.current(updatesChoice, general.updatesRevision)?.value
         if upgrading { defaults.set(true, forKey: SetupState.migratedFrom04Key) }
         defaults.set(true, forKey: SetupState.completedKey)
         defaults.removeObject(forKey: Self.dismissedKey)
-        general.applySetupChoices(history: history, autoStart: autoSpeak, openAtLogin: login)
+        defaults.removeObject(forKey: SetupState.screenAskedKey)
+        defaults.removeObject(forKey: Self.screenSeenKey)
+        general.applySetupChoices(history: history, autoStart: autoSpeak, openAtLogin: login, installUpdates: updates)
         historyChoice = nil
         loginChoice = nil
         autoSpeakChoice = nil
+        updatesChoice = nil
         close()
         didComplete()
     }
@@ -321,14 +429,31 @@ final class SetupGuideModel: ObservableObject {
         case .queued: break
         case let .audible(request):
             guard request.id == play.ticket else { return }
-            pendingPlay = nil
-            if play.approves, let uid = play.uid, let current = output(), current.uid == uid { general.approve(current) }
-            if play.tryIt, case .heard(let text, _) = tryIt { tryIt = .heard(text, spoken: true) }
+            confirm(play)
         case let .ended(request, _):
-            // Cancelled, failed or stopped before any audio: nothing approved, and the
-            // Try it button comes back.
-            if request.id == play.ticket { pendingPlay = nil }
+            // Cancelled, failed, stopped or ended before its audio was confirmed: nothing
+            // approved, the button comes back, and Try it offers "I heard it" for this play.
+            guard request.id == play.ticket else { return }
+            pendingPlay = nil
+            if play.tryIt, case .heard(_, false) = tryIt { unconfirmedPlay = play }
         }
+    }
+
+    /// The play's audio was confirmed: its output is approved if the play approves it and the
+    /// output is still that one, and Try it's answer counts as spoken ("Voice confirmed").
+    private func confirm(_ play: GuidePlay) {
+        pendingPlay = nil
+        unconfirmedPlay = nil
+        if play.approves, let uid = play.uid, let current = output(), current.uid == uid { general.approve(current) }
+        if play.tryIt, case .heard(let text, _) = tryIt { tryIt = .heard(text, spoken: true) }
+    }
+
+    /// "I heard it": the person confirms an answer whose audio the app could not confirm. It
+    /// counts exactly like confirmed audio for that request: the output it played on is approved
+    /// only if that play approves it (the button that named the output) and it is still the output.
+    func heardIt() {
+        guard case .heard(_, false) = tryIt, pendingPlay == nil, let play = unconfirmedPlay else { return }
+        confirm(play)
     }
 
     /// Re-reads the current output for the Try it button. Called every second while the
@@ -343,27 +468,115 @@ final class SetupGuideModel: ObservableObject {
     /// only output approved once the answer is heard (FINAL-02). The output is never read
     /// again here, so a route change after the click cannot become the approved one.
     private func play(_ text: String, approves: Bool, automatic: Bool, confirmed: String? = nil) {
+        unconfirmedPlay = nil
         guard let ticket = speak(text, automatic, confirmed) else {
             pendingPlay = nil
             shownOutput = output()
             return
         }
+        playedOn = output()
         pendingPlay = GuidePlay(ticket: ticket, uid: confirmed, approves: approves && confirmed != nil, tryIt: true)
         if automatic { automaticTicket = ticket }
     }
 
     // MARK: Screen Recording
 
-    func refreshPermission() { permission = checkPermission() }
+    /// Reads the preflight. Turning on while the Permission step is on screen moves the guide on
+    /// at the next tick.
+    func refreshPermission() {
+        let was = permission
+        permission = checkPermission()
+        if permission { probeGranted = false }
+        if step == .permission && permission && !was {
+            advancePending = true
+            ScreenAccess.log.notice("Screen Recording on: the preflight turned true without a relaunch")
+        }
+    }
+
+    /// The app or the guide's window came forward: check at once, without "Checking…".
+    func checkAccess() {
+        switch step {
+        case .permission: refreshPermission(); probe()
+        case .tryIt, .done: refreshPermission()
+        default: break
+        }
+    }
+
+    /// ScreenCaptureKit, only after asking in this run (never before: it could bring up macOS's
+    /// request) and only while the preflight says no. After a relaunch the preflight is fresh, so
+    /// a step still off then needs no second opinion.
+    private func probe() {
+        guard askedPermission, !permission, !probeInFlight else { return }
+        probeInFlight = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let listed = await self.probeAccess()
+            self.probeInFlight = false
+            self.noteProbe(listed)
+        }
+    }
+    private func noteProbe(_ listed: Bool) {
+        let relaunch = listed && !permission
+        if relaunch && !probeGranted {
+            ScreenAccess.log.notice("Screen Recording on for ScreenCaptureKit; the preflight still says no until a relaunch")
+            // The switch is on: if access is still off after the relaunch, the reset is the fix.
+            defaults.set(true, forKey: Self.screenSeenKey)
+        }
+        probeGranted = relaunch
+    }
+
     func requestPermission() {
         askedPermission = true
-        // The step is already saved, so a quit and reopen lands back here.
+        // The step is already saved, so a quit and reopen lands back here, and this run is
+        // remembered so the relaunched guide can tell that access is still off.
+        defaults.set(launch, forKey: SetupState.screenAskedKey)
         permission = askPermission()
     }
-    func openPrivacySettings() {
-        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+    func openPrivacySettings() { openSettings() }
+
+    /// "Check again": "Checking…" for a moment, then a result line, every time.
+    func checkAgain() {
+        guard !checking else { return }
+        checking = true
+        checkResult = nil
+        let started = ContinuousClock.now
+        refreshPermission()
+        // Asked in this run, or in an earlier one (the stale state, or after a reset the person
+        // finished by hand in System Settings): the click asks ScreenCaptureKit, so a switch turned
+        // on after the relaunch is seen and the step offers the next relaunch (Neon 3 #5).
+        let ask = (askedPermission || askedEarlier) && !permission
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if ask { self.noteProbe(await self.probeAccess()) }
+            let left = self.checkPause - (ContinuousClock.now - started)
+            if left > .zero { try? await Task.sleep(for: left) }
+            self.checking = false
+            guard self.step == .permission else { return }
+            self.checkResult = self.permission ? .on : self.probeGranted ? .onAfterRelaunch : .stillOff
+        }
     }
-    nonisolated static let resetCommand = "tccutil reset ScreenCapture com.zenalabs.SkydiveVoice"
+
+    /// The fix for an older copy's switch, only after the person clicked it: macOS forgets this
+    /// app's Screen Recording entry (tccutil, this bundle identifier only) and the guide asks
+    /// again, so macOS lists this copy and shows its own request with a way to System Settings.
+    /// One thing at a time: System Settings does not open as well (Opus F6); the step's Open
+    /// Settings button is there if macOS shows no request.
+    func resetPermission() {
+        guard !resetting else { return }
+        resetting = true
+        checkResult = nil
+        resetAccess { [weak self] succeeded in
+            guard let self else { return }
+            self.resetting = false
+            guard succeeded else { self.checkResult = .resetFailed; return }
+            self.askedEarlier = false
+            self.seenEarlier = false
+            self.defaults.removeObject(forKey: Self.screenSeenKey)
+            self.probeGranted = false
+            self.requestPermission()
+            self.checkResult = .resetDone
+        }
+    }
 
     // MARK: Try it
 
@@ -374,18 +587,25 @@ final class SetupGuideModel: ObservableObject {
         observer?.cancel()
         // A new session: an earlier answer's approval no longer waits for its audio.
         pendingPlay = nil
+        unconfirmedPlay = nil
+        playedOn = nil
         tryIt = .watching
         observer?.start(onAnswer: { [weak self] text in
-            guard let self, self.tryIt == .watching else { return }
+            guard let self, self.listening else { return }
             self.shownOutput = self.output()
             self.tryIt = .heard(text, spoken: false)
             self.found(text)
             // On an approved output the answer plays at once, like automatic replies, and
             // under the same rules (REV-04). It counts as spoken only once it is heard.
             if self.outputApproved() && self.mayAutoPlay() { self.play(text, approves: false, automatic: true) }
-        }, onTimeout: { [weak self] problem in
+        }, onUnmarked: { [weak self] in
+            // Said within a few seconds, not after the minute: Skydive answered without the
+            // marker. The watch goes on in case a marked answer still comes (Opus F5).
             guard let self, self.tryIt == .watching else { return }
-            self.tryIt = .problem(problem ?? self.diagnose())
+            self.tryIt = .unmarked
+        }, onTimeout: { [weak self] problem in
+            guard let self, self.listening else { return }
+            self.tryIt = .problem(problem ?? (self.tryIt == .unmarked ? .noMarker : self.diagnose()))
         })
     }
 
@@ -400,8 +620,8 @@ final class SetupGuideModel: ObservableObject {
     }
 
     func stopWatching() {
-        if tryIt == .watching { observer?.cancel() }
-        if tryIt == .watching { tryIt = .idle }
+        if listening { observer?.cancel() }
+        if listening { tryIt = .idle }
     }
 
     /// Forgets Try it's transient state: the watch, a recognized answer and a play still
@@ -411,6 +631,8 @@ final class SetupGuideModel: ObservableObject {
         if stopAudio, let ticket = automaticTicket { cancelPlay(ticket) }
         automaticTicket = nil
         pendingPlay = nil
+        unconfirmedPlay = nil
+        playedOn = nil
         tryIt = .idle
     }
     /// Lock, sleep or a session switch.
@@ -429,7 +651,6 @@ struct SetupGuideView: View {
     var window: () -> NSWindow? = { nil }
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
-    @State private var copiedReset = false
     private var ink: Ink { Ink(scheme, contrast) }
     private let side: CGFloat = 32
     private var framed: Bool { ![.move, .welcome, .done].contains(model.step) }
@@ -630,52 +851,112 @@ struct SetupGuideView: View {
         VStack(alignment: .leading, spacing: 20) {
             heading("rectangle.dashed.badge.record", "Allow Screen Recording",
                     "Skydive shows its answers in small overlay windows. To read them, macOS asks you to allow Screen Recording.")
-            if !model.askedPermission || model.permission {
+            switch model.access {
+            case .notAsked, .granted:
                 card {
                     point("eye", "Only Skydive’s overlay windows are read, never the rest of your screen.")
                     point("lock", Self.permissionPrivacy)
                     point("speaker.slash", "Only answers Skydive marks for reading are spoken.")
                 }
-            }
-            if model.permission {
-                status("checkmark.circle.fill", "Screen Recording is on")
-            } else if model.askedPermission {
+                if model.access == .granted {
+                    status("checkmark.circle.fill", "Screen Recording is on")
+                } else {
+                    hint(model.upgrading
+                         ? "macOS treats this version as a new app, so it asks again. If the old switch looks on, it still needs this step. macOS may ask you to quit and reopen the app; the guide picks up where you left off."
+                         : "macOS may ask you to quit and reopen Skydive Voice. The guide picks up where you left off.")
+                    Button { model.requestPermission() } label: {
+                        Label("Allow Screen Recording", systemImage: "checkmark.shield")
+                    }.buttonStyle(CapsuleAction(ink: ink, primary: true))
+                }
+            case .waiting:
                 card {
                     Text("Turn on Skydive Voice in System Settings").font(.system(size: 15, weight: .semibold))
-                    hint("Privacy & Security > Screen Recording. When macOS asks to quit and reopen, choose Quit & Reopen, or use Relaunch below. The guide continues here.")
+                    hint(Self.waitingHint)
                     HStack(spacing: 10) {
-                        Button("Relaunch and continue") { model.relaunch() }.buttonStyle(CapsuleAction(ink: ink, primary: true))
-                        Button("Open Settings") { model.openPrivacySettings() }.buttonStyle(CapsuleAction(ink: ink))
-                        Button("Check again") { model.refreshPermission() }.buttonStyle(CapsuleAction(ink: ink))
+                        Button("Open Settings") { model.openPrivacySettings() }.buttonStyle(CapsuleAction(ink: ink, primary: true))
+                        Button("Relaunch and continue") { model.relaunch() }.buttonStyle(CapsuleAction(ink: ink))
+                        checkButton
                     }
+                    checkLine
                 }
-                listedButOff
-            } else {
-                hint(model.upgrading
-                     ? "macOS treats this version as a new app, so it asks again. If the old switch looks on, it still needs this step. macOS may ask you to quit and reopen the app; the guide picks up where you left off."
-                     : "macOS may ask you to quit and reopen Skydive Voice. The guide picks up where you left off.")
-                Button { model.requestPermission() } label: {
-                    Label("Allow Screen Recording", systemImage: "checkmark.shield")
-                }.buttonStyle(CapsuleAction(ink: ink, primary: true))
+            case .relaunchNeeded:
+                card {
+                    status("checkmark.circle.fill", "Screen Recording is on in macOS")
+                    hint("Skydive Voice can use it after a relaunch. The guide continues here.")
+                    HStack(spacing: 10) {
+                        Button("Relaunch to finish") { model.relaunch() }.buttonStyle(CapsuleAction(ink: ink, primary: true))
+                            .keyboardShortcut(.defaultAction)
+                        checkButton
+                    }
+                    checkLine
+                }
+            case .stale:
+                // Seen on in an earlier run and still off: an older copy's switch, so the reset
+                // leads. Never seen on: most likely it was not switched on yet, so System
+                // Settings leads and the reset stays one click away (Opus F6).
+                let resetFirst = model.seenEarlier
+                card {
+                    Text("Screen Recording is still off").font(.system(size: 15, weight: .semibold))
+                    hint(resetFirst ? Self.staleHint : Self.staleOffHint)
+                    HStack(spacing: 10) {
+                        if resetFirst {
+                            resetButton(primary: true)
+                            Button("Open Settings") { model.openPrivacySettings() }.buttonStyle(CapsuleAction(ink: ink))
+                        } else {
+                            Button("Open Settings") { model.openPrivacySettings() }.buttonStyle(CapsuleAction(ink: ink, primary: true))
+                            resetButton(primary: false)
+                        }
+                    }
+                    // A switch turned on since the relaunch needs one more (Neon 3 #5).
+                    HStack(spacing: 10) {
+                        checkButton
+                        Button("Relaunch and continue") { model.relaunch() }.buttonStyle(CapsuleAction(ink: ink))
+                    }
+                    checkLine
+                }
             }
         }
     }
 
-    private var listedButOff: some View {
-        DisclosureGroup("Listed in System Settings but still not working?") {
-            VStack(alignment: .leading, spacing: 10) {
-                hint("Select Skydive Voice in the Screen Recording list and remove it with the minus button. Then add it again with the plus button and relaunch. Or reset the permission in Terminal:")
-                HStack(spacing: 10) {
-                    Text(SetupGuideModel.resetCommand).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
-                        .padding(.horizontal, 10).padding(.vertical, 7).background(ink.well, in: RoundedRectangle(cornerRadius: 8))
-                    Button(copiedReset ? "Copied" : "Copy") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(SetupGuideModel.resetCommand, forType: .string)
-                        copiedReset = true
-                    }.buttonStyle(CapsuleAction(ink: ink))
-                }
-            }.padding(.top, 8)
-        }.font(.system(size: 14)).foregroundStyle(ink.ink)
+    /// The Permission step's copy for its states, plain and checked by the tests.
+    static let waitingHint = "Privacy & Security > Screen & System Audio Recording. This page checks by itself and moves on once it’s on. If macOS asks to quit and reopen, choose Quit & Reopen. The guide continues here."
+    static let staleHint = "If the Skydive Voice switch is already on, macOS still has the switch from an older copy of Skydive Voice. Reset it, then turn it on again in System Settings."
+    static let staleOffHint = "Turn on Skydive Voice in Privacy & Security > Screen & System Audio Recording. If its switch is already on, it belongs to an older copy of Skydive Voice. Reset it, then turn it on again."
+    static let resetDoneLine = "Reset done. When macOS asks, open System Settings and turn on Skydive Voice."
+    static let resetFailedLine = "That didn’t work. In System Settings, select Skydive Voice, remove it with the minus button, then add it again with the plus button."
+
+    private func resetButton(primary: Bool) -> some View {
+        Button(model.resetting ? "Resetting…" : "Reset and try again") { model.resetPermission() }
+            .buttonStyle(CapsuleAction(ink: ink, primary: primary)).disabled(model.resetting)
+            .accessibilityHint("Clears the Screen Recording switch for Skydive Voice only, then asks again")
+    }
+
+    private var checkButton: some View {
+        Button(model.checking ? "Checking…" : "Check again") { model.checkAgain() }
+            .buttonStyle(CapsuleAction(ink: ink)).disabled(model.checking)
+    }
+
+    /// What the last check or reset found. Empty while checking, so each click shows anew.
+    @ViewBuilder private var checkLine: some View {
+        if model.checking {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Checking…").font(.system(size: 13)).foregroundStyle(ink.detail)
+            }.accessibilityElement(children: .combine)
+        } else if let result = model.checkResult {
+            let (symbol, text, warning): (String, String, Bool) = switch result {
+            case .on: ("checkmark.circle.fill", "Screen Recording is on.", false)
+            case .onAfterRelaunch: ("arrow.clockwise.circle.fill", "It’s on in macOS. Relaunch to finish.", false)
+            case .stillOff: ("xmark.circle", "Still off. Checked just now.", false)
+            case .resetDone: ("checkmark.circle", Self.resetDoneLine, false)
+            case .resetFailed: ("exclamationmark.triangle.fill", Self.resetFailedLine, true)
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: symbol).foregroundStyle(warning ? ink.warning : ink.accent).accessibilityHidden(true)
+                Text(text).font(.system(size: 13)).foregroundStyle(warning ? ink.warning : ink.detail)
+                    .fixedSize(horizontal: false, vertical: true)
+            }.accessibilityElement(children: .combine)
+        }
     }
 
     private func numbered(_ number: Int, _ text: String) -> some View {
@@ -764,34 +1045,98 @@ struct SetupGuideView: View {
                     }
                     hint("Ask Skydive now. Use its shortcut, Control + Space by default.")
                     Button("Stop") { model.stopWatching() }.buttonStyle(CapsuleAction(ink: ink))
+                case .unmarked:
+                    // Said within a few seconds; the watch goes on in case a marked answer comes.
+                    trouble(.noMarker)
+                    copyInstruction(primary: true)
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("Still listening for a marked answer…").font(.system(size: 13)).foregroundStyle(ink.detail)
+                        Spacer(minLength: 8)
+                        Button("Stop") { model.stopWatching() }.buttonStyle(CapsuleAction(ink: ink))
+                    }.accessibilityElement(children: .contain)
                 case .heard(let text, let spoken):
-                    status("checkmark.circle.fill", "It works")
-                    Text("“\(text)”").font(.system(size: 15)).foregroundStyle(ink.detail).fixedSize(horizontal: false, vertical: true)
-                    if !spoken && model.pendingPlay == nil {
-                        // The button names the output and says who will hear it (the same
-                        // question as the menu), and approves exactly that output.
-                        let shown = model.shownOutput
-                        HStack(spacing: 10) {
-                            Button { model.playHeard(on: shown?.uid) } label: {
-                                Label(shown?.promptTitle ?? "Check your sound output", systemImage: shown?.symbol ?? "headphones")
-                            }.buttonStyle(CapsuleAction(ink: ink, primary: true)).disabled(shown == nil)
-                            Button("Try again") { model.startWatching() }.buttonStyle(CapsuleAction(ink: ink))
-                        }
-                        if let shown { hint(shown.promptDetail) }
-                    } else {
-                        Button("Try again") { model.startWatching() }.buttonStyle(CapsuleAction(ink: ink))
-                    }
+                    heard(text, spoken: spoken)
                 case .problem(let problem):
                     trouble(problem)
                     HStack(spacing: 10) {
-                        Button("Try again") { model.startWatching() }.buttonStyle(CapsuleAction(ink: ink, primary: true))
-                        troubleAction(problem)
+                        if problem == .noMarker {
+                            // Copy, paste in ChatGPT, then try again.
+                            copyInstruction(primary: !model.copied)
+                            Button("Try again") { model.startWatching() }.buttonStyle(CapsuleAction(ink: ink, primary: model.copied))
+                        } else {
+                            Button("Try again") { model.startWatching() }.buttonStyle(CapsuleAction(ink: ink, primary: true))
+                            troubleAction(problem)
+                        }
                     }
                 }
             }
             if model.tryIt == .idle { hint("You can skip this and try it later.") }
         }
     }
+
+    /// One stage of Try it: done (a check), in progress (a spinner) or still to come (a circle).
+    private func stage(_ done: Bool, _ title: String, _ detail: String? = nil, busy: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Group {
+                if busy { ProgressView().controlSize(.small) }
+                else { Image(systemName: done ? "checkmark.circle.fill" : "circle").foregroundStyle(done ? ink.accent : ink.detail) }
+            }.frame(width: 18).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(done || busy ? ink.ink : ink.detail)
+                if let detail { Text(detail).font(.system(size: 13)).foregroundStyle(ink.detail).fixedSize(horizontal: false, vertical: true) }
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(busy ? "In progress" : done ? "Done" : "Not yet")
+    }
+
+    /// A recognized answer: "Answer seen" at once, "Voice confirmed" only once its audio really
+    /// played on the output (or the person said they heard it), never before (Astra 7, Opus F5).
+    @ViewBuilder private func heard(_ text: String, spoken: Bool) -> some View {
+        let playing = model.pendingPlay != nil
+        let output = model.playedOn ?? model.shownOutput
+        stage(true, "Answer seen", "“\(text)”")
+        if spoken {
+            stage(true, "Voice confirmed", output.map { "Read aloud on \($0.name). It works." } ?? "Read aloud. It works.")
+            Button("Try again") { model.startWatching() }.buttonStyle(CapsuleAction(ink: ink))
+        } else if playing {
+            stage(false, output.map { "Playing on \($0.name)…" } ?? "Playing…", busy: true)
+        } else {
+            stage(false, "Voice not confirmed yet", model.unconfirmedPlay == nil ? nil
+                  : "Didn’t hear it? Check the volume and your sound output, then play it again.")
+            // The button names the output and says who will hear it (the same question as the
+            // menu), and approves exactly that output once its audio is confirmed.
+            let shown = model.shownOutput
+            let speak = Button { model.playHeard(on: shown?.uid) } label: {
+                Label(shown?.promptTitle ?? "Check your sound output", systemImage: shown?.symbol ?? "headphones")
+            }.buttonStyle(CapsuleAction(ink: ink, primary: true)).disabled(shown == nil)
+            let heardIt = Button("I heard it") { model.heardIt() }.buttonStyle(CapsuleAction(ink: ink))
+                .accessibilityHint("Confirms the voice played, when Skydive Voice couldn’t tell by itself")
+            let again = Button("Try again") { model.startWatching() }.buttonStyle(CapsuleAction(ink: ink))
+            // A long output name moves "I heard it" to its own line.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) { speak; if model.unconfirmedPlay != nil { heardIt }; again }
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) { speak; again }
+                    if model.unconfirmedPlay != nil { heardIt }
+                }
+            }
+            if let shown { hint(shown.promptDetail) }
+        }
+    }
+
+    /// Copy instruction, with its Copied state, for the missing marker.
+    private func copyInstruction(primary: Bool) -> some View {
+        Button { model.copy(); model.copied = true } label: {
+            Label(model.copied ? "Copied" : "Copy instruction", systemImage: model.copied ? "checkmark" : "doc.on.doc")
+        }.buttonStyle(CapsuleAction(ink: ink, primary: primary))
+    }
+
+    /// The missing marker, in Try it's words: most often a ChatGPT update reset Skydive's custom
+    /// instructions, so the fix is to paste the instruction again (owner field test, Opus F1/F5).
+    static let noMarkerTitle = "Skydive answered without the marker"
+    static let noMarkerHint = "Skydive Voice reads only answers marked “Voice reply”. A ChatGPT update may have reset Skydive’s custom instructions. Copy the instruction and paste it again in ChatGPT Settings > Skydive > Custom instructions."
 
     @ViewBuilder private func trouble(_ problem: TryItProblem) -> some View {
         switch problem {
@@ -813,8 +1158,8 @@ struct SetupGuideView: View {
             status("exclamationmark.triangle.fill", "No Skydive answer showed up", warning: true)
             hint("Ask Skydive the question and wait until its answer appears on screen.")
         case .noMarker:
-            status("exclamationmark.triangle.fill", "Skydive showed no marked answer", warning: true)
-            hint("Check that the instruction is in ChatGPT Settings > Skydive > Custom instructions, not in the general custom instructions.")
+            status("exclamationmark.triangle.fill", Self.noMarkerTitle, warning: true)
+            hint(Self.noMarkerHint)
         }
     }
 
@@ -822,7 +1167,6 @@ struct SetupGuideView: View {
         switch problem {
         case .permission: Button("Go to Permission") { model.show(.permission) }.buttonStyle(CapsuleAction(ink: ink))
         case .noVoice: Button("Go to Voice") { model.show(.voice) }.buttonStyle(CapsuleAction(ink: ink))
-        case .noMarker: Button("Go to Instructions") { model.show(.instructions) }.buttonStyle(CapsuleAction(ink: ink))
         default: EmptyView()
         }
     }
@@ -856,6 +1200,9 @@ struct SetupGuideView: View {
                     toggle("Open at login", "Skydive Voice waits quietly in the menu bar.", $model.openAtLogin)
                     Rectangle().fill(ink.line).frame(height: 1).accessibilityHidden(true)
                     toggle("Speak automatically when Skydive opens", approvedOutputs, $model.autoSpeak)
+                    Rectangle().fill(ink.line).frame(height: 1).accessibilityHidden(true)
+                    toggle("Install updates automatically", "Updates install when you’re not using Skydive and nothing is playing. Your settings stay.",
+                           $model.installUpdates)
                 }.toggleStyle(VoiceSwitch(ink: ink))
             } else {
                 HStack(spacing: 10) {
@@ -887,12 +1234,13 @@ struct SetupGuideView: View {
         HStack(spacing: 10) {
             switch model.step {
             case .move:
-                Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.plain).foregroundStyle(ink.accent)
+                Button("Quit") { model.quit() }.buttonStyle(.plain).foregroundStyle(ink.accent)
                 Spacer()
                 Button("Move to Applications") { model.move() }.buttonStyle(CapsuleAction(ink: ink, primary: true))
                     .keyboardShortcut(.defaultAction)
             case .welcome:
-                Button("Skip setup") { model.dismiss() }.buttonStyle(.plain).foregroundStyle(ink.accent)
+                Button(Self.finishLater) { model.dismiss() }.buttonStyle(.plain).foregroundStyle(ink.accent)
+                    .accessibilityHint(Self.finishLaterHint)
                 Spacer()
                 Button("Get started") { model.next() }.buttonStyle(CapsuleAction(ink: ink, primary: true))
                     .keyboardShortcut(.defaultAction)
@@ -904,16 +1252,19 @@ struct SetupGuideView: View {
                 Button(ready ? "Done" : "Finish later", action: model.doneAction(choicesShown: ready))
                     .buttonStyle(CapsuleAction(ink: ink, primary: true)).keyboardShortcut(.defaultAction)
             default:
-                Button("Skip setup") { model.dismiss() }.buttonStyle(.plain).foregroundStyle(ink.accent)
+                Button(Self.finishLater) { model.dismiss() }.buttonStyle(.plain).foregroundStyle(ink.accent)
+                    .accessibilityHint(Self.finishLaterHint)
                 Spacer()
                 Button("Back") { model.back() }.buttonStyle(CapsuleAction(ink: ink))
-                // Return never skips an unfinished step: "Skip for now" is secondary and
-                // has no default shortcut; the step's own action is the primary one.
-                if continueTitle == "Continue" {
+                // Return never skips an unfinished step: "Skip this step" is secondary and has
+                // no default shortcut; the step's own action is the primary one. An answer seen
+                // whose voice is not confirmed yet continues without Return too: the step's
+                // primary action is the button that plays it.
+                if continueTitle == Self.skipStep || model.step == .tryIt && model.tryIt != .heard(currentAnswer, spoken: true) {
+                    Button(continueTitle) { model.next() }.buttonStyle(CapsuleAction(ink: ink))
+                } else {
                     Button(continueTitle) { model.next() }.buttonStyle(CapsuleAction(ink: ink, primary: true))
                         .keyboardShortcut(.defaultAction)
-                } else {
-                    Button(continueTitle) { model.next() }.buttonStyle(CapsuleAction(ink: ink))
                 }
             }
         }
@@ -922,15 +1273,26 @@ struct SetupGuideView: View {
         .overlay(alignment: .top) { Rectangle().fill(ink.line).frame(height: 1) }
     }
 
+    /// The footer's words (Opus F7): "Finish later" closes the guide and keeps setup unfinished
+    /// (Finish Setup in the menu continues it); "Skip this step" moves on to the next step.
+    static let finishLater = "Finish later"
+    static let finishLaterHint = "Closes the guide. Finish Setup in the Skydive Voice menu continues where you stopped."
+    static let skipStep = "Skip this step"
+
     private var continueTitle: String {
         switch model.step {
-        case .voice: return installer.installed ? "Continue" : "Skip for now"
-        case .permission: return model.permission ? "Continue" : "Skip for now"
+        case .voice: return installer.installed ? "Continue" : Self.skipStep
+        case .permission: return model.permission ? "Continue" : Self.skipStep
         case .tryIt:
             if case .heard = model.tryIt { return "Continue" }
-            return "Skip for now"
+            return Self.skipStep
         default: return "Continue"
         }
+    }
+    /// The answer Try it shows, for comparing its state.
+    private var currentAnswer: String {
+        if case .heard(let text, _) = model.tryIt { return text }
+        return ""
     }
 }
 
@@ -941,6 +1303,7 @@ final class SetupGuideWindow: NSWindow, NSWindowDelegate {
     var ticking: Bool { ticker != nil }
     private var hiding: NSObjectProtocol?
     private var unhiding: NSObjectProtocol?
+    private var activating: NSObjectProtocol?
     /// On screen right now (visible and not minimized). A seam for tests.
     var onScreen: () -> Bool = { false }
     init(model: SetupGuideModel, installer: VoiceInstaller, display: Display, coldStart: @escaping () -> Bool) {
@@ -963,12 +1326,20 @@ final class SetupGuideWindow: NSWindow, NSWindowDelegate {
         unhiding = NotificationCenter.default.addObserver(forName: NSApplication.didUnhideNotification, object: nil, queue: .main) {
             [weak self] _ in MainActor.assumeIsolated { if let self, self.onScreen() { self.visibilityChanged(true) } }
         }
+        // Back from System Settings: check Screen Recording at once, not only at the next tick.
+        activating = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) {
+            [weak self] _ in MainActor.assumeIsolated { if let self, self.onScreen() { self.model.checkAccess() } }
+        }
         onScreen = { [weak self] in self.map { $0.isVisible && !$0.isMiniaturized } ?? false }
     }
     func show() {
         if isMiniaturized { deminiaturize(nil) }
         NSApp.activate()
         makeKeyAndOrderFront(nil)
+        // A menu bar app that macOS or the guide relaunched opens in the background, and macOS
+        // may refuse activate() while System Settings is in front (cooperative activation). The
+        // guide still comes to the front, above System Settings, so it visibly continues.
+        orderFrontRegardless()
         visibilityChanged(true)
     }
     /// On screen: refresh every second. Hidden, minimized or closed: no timer at all,
@@ -991,7 +1362,9 @@ final class SetupGuideWindow: NSWindow, NSWindowDelegate {
     deinit {
         if let hiding { NotificationCenter.default.removeObserver(hiding) }
         if let unhiding { NotificationCenter.default.removeObserver(unhiding) }
+        if let activating { NotificationCenter.default.removeObserver(activating) }
     }
+    func windowDidBecomeKey(_ notification: Notification) { if onScreen() { model.checkAccess() } }
     func windowWillMiniaturize(_ notification: Notification) { visibilityChanged(false) }
     func windowDidDeminiaturize(_ notification: Notification) { visibilityChanged(true) }
     func windowWillClose(_ notification: Notification) { visibilityChanged(false) }

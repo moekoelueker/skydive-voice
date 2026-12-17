@@ -41,6 +41,17 @@ func setupSnapshots() throws {
         ("voice-ready",.voice,{_ in installer.preview(.installed)}),
         ("permission",.permission,{$0.permission = false}),
         ("permission-asked",.permission,{$0.permission = false;$0.askedPermission = true}),
+        // Check again: "Checking…" for a moment, then what it found.
+        ("permission-checking",.permission,{$0.permission = false;$0.askedPermission = true;$0.checking = true}),
+        ("permission-still-off",.permission,{$0.permission = false;$0.askedPermission = true;$0.checkResult = .stillOff}),
+        // macOS has the switch on, this run sees it after a relaunch.
+        ("permission-relaunch",.permission,{$0.permission = false;$0.askedPermission = true;$0.probeGranted = true}),
+        // Asked before the relaunch and still off: an older copy's switch, with the reset.
+        ("permission-stale",.permission,{$0.permission = false;$0.askedEarlier = true}),
+        // Seen on in the earlier run: the reset leads (Opus F6).
+        ("permission-stale-seen",.permission,{$0.permission = false;$0.askedEarlier = true;$0.seenEarlier = true}),
+        ("permission-reset-done",.permission,{$0.permission = false;$0.askedPermission = true;$0.checkResult = .resetDone}),
+        ("permission-reset-failed",.permission,{$0.permission = false;$0.askedEarlier = true;$0.checkResult = .resetFailed}),
         ("permission-on",.permission,{$0.permission = true}),
         ("instructions",.instructions,{$0.copied = false}),
         ("test",.test,{_ in installer.preview(.installed)}),
@@ -48,6 +59,20 @@ func setupSnapshots() throws {
         ("try-idle",.tryIt,{$0.tryIt = .idle;display.status = "Kokoro ready"}),
         ("try-watching",.tryIt,{$0.tryIt = .watching}),
         ("try-heard",.tryIt,{$0.tryIt = .heard("Two plus two is four.",spoken:true)}),
+        // Played, but its audio was not confirmed: I heard it (Astra 7).
+        ("try-unconfirmed",.tryIt,{ model in
+            model.tryIt = .heard("Two plus two is four.",spoken:false)
+            model.speak = {_,_,_ in 41}
+            model.playHeard(on:"preview-headphones")
+            model.playback(.ended(Utterance(id:41,text:"x",uuid:nil,automatic:false),audible:false))
+        }),
+        ("try-playing",.tryIt,{ model in
+            model.tryIt = .heard("Two plus two is four.",spoken:false)
+            model.speak = {_,_,_ in 42}
+            model.playHeard(on:"preview-headphones")
+        }),
+        // An answer without the marker, said within seconds while still listening (Opus F5).
+        ("try-unmarked",.tryIt,{$0.tryIt = .unmarked}),
         ("try-play",.tryIt,{$0.tryIt = .heard("Two plus two is four.",spoken:false)}),
         ("try-play-speakers",.tryIt,{$0.output = {speakers};$0.refreshOutput();$0.tryIt = .heard("Two plus two is four.",spoken:false)}),
         ("try-no-voice",.tryIt,{$0.tryIt = .problem(.noVoice)}),
@@ -69,7 +94,9 @@ func setupSnapshots() throws {
         if upgrading {defaults.set(1.25,forKey:"speed")}
         for scene in scenes(upgrading:upgrading) {
             let model = SetupGuideModel(defaults:defaults,needsMove:scene.step == .move,
-                                        general:GeneralSettings(defaults:defaults,login:FakeLogin(),needsMove:{scene.step == .move}))
+                                        general:GeneralSettings(defaults:defaults,login:FakeLogin(),needsMove:{scene.step == .move},
+                                                                        // As the app's Info.plist: updates on by default.
+                                                                        updates:UpdatePreferences(defaults:defaults,info:[UpdateStore.checksKey:true,UpdateStore.installKey:true])))
             model.voiceReady = {installer.installed}
             model.checkPermission = {model.permission}
             model.output = {headphones}
@@ -98,6 +125,8 @@ func setupSnapshots() throws {
         return d
     }
     help.noticeActive = {true}
+    help.lastNote = {LastNote(at:Date(timeIntervalSince1970:1_800_000_000),outcome:.skipped(.unmarked))}
+    help.output = {("Headphones",true)}
     help.refresh()
     for dark in [false,true] {
         help.removed = nil

@@ -109,11 +109,13 @@ struct ServiceState:Equatable {
 struct CapsuleAction:ButtonStyle {
     let ink:Ink
     var primary = false
+    /// The small capsule of the Settings footer's update button: 28 pt high, 13 pt text.
+    var compact = false
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration:Configuration)->some View {
         configuration.label
-            .font(.system(size:14,weight:.semibold)).foregroundStyle(primary ? ink.onAccent : ink.ink)
-            .padding(.horizontal,15).frame(minHeight:36)
+            .font(.system(size:compact ? 13 : 14,weight:.semibold)).foregroundStyle(primary ? ink.onAccent : ink.ink)
+            .padding(.horizontal,compact ? 12 : 15).frame(minHeight:compact ? 28 : 36)
             .background(Capsule().fill(primary ? ink.accent : ink.surface))
             .overlay(Capsule(style:.circular).strokeBorder(primary ? Color.clear : ink.border.opacity(ink.strong ? 1 : 0.7)))
             .opacity(!enabled ? 0.5 : configuration.isPressed ? 0.7 : 1)

@@ -10,13 +10,13 @@ func transportTests() throws {
     try player.offline()
     let seconds = (0..<240000).map { Float(sin(440.0 * Double($0) * Double.pi / 12000) * 0.08) }
     var done = 0
-    try player.enqueue(seconds,last:false) {fatalError("premature end")}
+    try player.enqueue(seconds,last:false) {_ in fatalError("premature end")}
     let peak = try player.render(24)
     let position = player.position
     print("Initial render",peak,position)
     precondition(peak > 0.01 && (20000...30000).contains(position),"offline playback")
     player.pause(true)
-    try player.enqueue(seconds,last:true) {done += 1}
+    try player.enqueue(seconds,last:true) {_ in done += 1}
     _ = try player.render(8)
     precondition(player.position == position,"paused while buffering tail")
     player.rate = 1.5
@@ -266,7 +266,7 @@ func hardwareOutputTests() throws {
         let player = Player()
         player.output = target
         do {
-            try player.enqueue(silence,last:true) {}
+            try player.enqueue(silence,last:true) {_ in}
             preconditionFailure("refused before the engine starts")
         } catch {}
         player.stop()
@@ -323,7 +323,7 @@ func snapshots() throws {
         precondition(calls == [callback])
         calls.removeAll()
         prefs.appearance = i % 2 == 0 ? .light : .dark
-        let view = SettingsView(prefs:prefs,display:display,keys:keys,icon:icon,general:general)
+        let view = SettingsView(prefs:prefs,display:display,keys:keys,icon:icon,page:0,general:general)
         try save(view.frame(width:542,height:652),"state\(i)",dark:i%2 == 1)
     }
     display.copy(false)
@@ -364,12 +364,14 @@ func snapshots() throws {
         },tag+"-matrix",dark:dark)
         display.text = ""
     }
+    try notePillSnapshots(save:{try save($0,$1,dark:$2)})
     keys.problem = "This shortcut is unavailable. Choose a different shortcut."
     let short = SettingsView(prefs:prefs,display:display,keys:keys,icon:icon,page:1,general:general)
     try save(short.frame(width:542,height:460),"conflict",dark:true)
     print("PASS seven states, callback selection, setup, shortcut conflict and appearance previews")
     keys.problem = ""
     try extraSnapshots(prefs:prefs,display:display,keys:keys,icon:icon)
+    try updateSnapshots(prefs:prefs,display:display,keys:keys,icon:icon)
     let window = PreferencesWindow(prefs,display,keys,general:general)
     precondition(window.contentView!.frame.width >= 478 && window.contentView!.frame.height >= 580)
     let panel = VoicePanel()
@@ -394,7 +396,7 @@ func offlineKokoro() throws {
     let player = Player()
     try player.offline()
     player.rate = 1.25
-    try player.enqueue(audio,last:true) {}
+    try player.enqueue(audio,last:true) {_ in}
     let peak = try player.render(20)
     player.pause(true)
     try player.seek(-5)

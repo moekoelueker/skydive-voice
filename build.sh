@@ -3,7 +3,7 @@
 #
 # Builds Skydive Voice.app with its embedded voice worker and Sparkle, signs it inside
 # out, checks the bundle, and for anything but "build" also compiles and runs the
-# .build/check harness against that app.
+# .build/check harness against that app. "test" then runs scripts/test-publish.sh.
 #
 # APP_OUTPUT      where the app goes (default .build/Skydive Voice.app)
 # SIGN_IDENTITY   codesign identity (default: the first Apple Development identity)
@@ -52,10 +52,34 @@ contents="$bundle/Contents"
 mkdir -p "$contents/MacOS" "$contents/Helpers" "$contents/Frameworks" "$contents/Resources"
 cp "${INFO_PLIST:-Info.plist}" "$contents/Info.plist"
 cp Assets/AppIcon.icns LICENSE THIRD_PARTY_LICENSES.md "$contents/Resources/"
+# Release notes for Settings > About > What's new: docs/release-notes/VERSION.txt for every
+# version up to the one being built (line 1 a one-sentence summary, then one item per line).
+version_le() { # version_le A B: A <= B, compared number by number
+  local IFS=. i
+  local -a a=($1) b=($2)
+  for ((i = 0; i < ${#a[@]} || i < ${#b[@]}; i++)); do
+    (( 10#${a[i]:-0} < 10#${b[i]:-0} )) && return 0
+    (( 10#${a[i]:-0} > 10#${b[i]:-0} )) && return 1
+  done
+  return 0
+}
+built_version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$contents/Info.plist")
+for notes in docs/release-notes/*.txt; do
+  [[ -f "$notes" ]] || continue
+  notes_version=$(basename "$notes" .txt)
+  [[ $notes_version =~ ^[0-9]+(\.[0-9]+)*$ ]] && version_le "$notes_version" "$built_version" || continue
+  mkdir -p "$contents/Resources/ReleaseNotes"
+  cp "$notes" "$contents/Resources/ReleaseNotes/$notes_version.txt"
+done
 debug=()
 [[ $release == 1 ]] && debug=(-g)
+# Update-rehearsal copies only (scripts/rehearse-update.sh sets REHEARSAL=1): compiles in the
+# rehearsal's microphone switch. Every other build, release builds included, defines nothing.
+defines=()
+[[ ${REHEARSAL:-0} == 1 ]] && defines=(-DREHEARSAL)
 # Run from the work folder: with -g, swiftc leaves its dSYM and module files there.
 (cd "$work" && swiftc -swift-version 5 -O -whole-module-optimization -target arm64-apple-macosx26.0 ${debug[@]+"${debug[@]}"} \
+  ${defines[@]+"${defines[@]}"} \
   -file-prefix-map "$root=/src" -debug-prefix-map "$root=/src" -F "$sparkle" -framework Sparkle \
   -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
   "$root"/Sources/*.swift "$root"/Worker/Sources/VoiceProtocol/*.swift -o "$work/SkydiveVoice")
@@ -114,5 +138,7 @@ case $mode in
       -F "$sparkle" -framework Sparkle -Xlinker -rpath -Xlinker "$sparkle" \
       "${sources[@]}" Worker/Sources/VoiceProtocol/*.swift Worker/Sources/SkydiveVoiceWorker/Inflections.swift \
       Tests/*.swift -o .build/check
-    SKYDIVE_VOICE_APP="$app" .build/check "$@" ;;
+    SKYDIVE_VOICE_APP="$app" .build/check "$@"
+    # The publish script, against stand-ins for GitHub (no network).
+    if [[ $mode == test ]]; then scripts/test-publish.sh; fi ;;
 esac

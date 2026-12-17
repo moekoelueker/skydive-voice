@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 /// The voice files as the Setup Guide and Settings see them. Main actor only.
 @MainActor
@@ -41,6 +42,12 @@ final class VoiceInstaller: ObservableObject {
         refresh()
     }
 
+    /// A download, an import or a fingerprint check started or ended (true while one runs). Not
+    /// for every progress step: the update gate asks again only when this changes (S2).
+    var busyChanges: AnyPublisher<Bool, Never> {
+        Publishers.CombineLatest3($phase.map { $0 == .installing }, $checking, $importing)
+            .map { $0 || $1 || $2 }.removeDuplicates().dropFirst().eraseToAnyPublisher()
+    }
     var installed: Bool { phase == .installed }
     var working: Bool { phase == .installing }
     var fraction: Double { total > 0 ? min(1, Double(received) / Double(total)) : 0 }
@@ -67,6 +74,9 @@ final class VoiceInstaller: ObservableObject {
         } else if VoiceFiles.complete(at: root) {
             guard check == nil else { return }
             if VoiceFiles.knownFailed(at: root) {
+                // A repair download that failed keeps saying why (offline, no space), instead of
+                // going back to "didn't match" at once (Neon audio 3).
+                if let failure, failure != Self.damaged { return }
                 phase = .failed(Self.damaged)
                 return
             }
@@ -125,8 +135,11 @@ final class VoiceInstaller: ObservableObject {
             self.phase = outcome
             if outcome == .installed {
                 self.received = self.total
+                // A worker loaded before the repair still holds the replaced files: unload it
+                // before the new files warm up (Neon audio 4).
+                self.willRemove()
                 self.didInstall()
-            } else {
+            } else if outcome == .missing {
                 self.refresh()
             }
         }

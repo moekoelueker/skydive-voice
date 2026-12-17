@@ -9,7 +9,7 @@ import ScreenCaptureKit
 @MainActor
 func scriptedObserver(_ frames:[Frame?],skydive:pid_t? = 4242)->SetupObserver {
     var index = 0
-    return SetupObserver(scan:{ _,_ in
+    return SetupObserver(scan:{ _,_,_ in
         let next = frames[min(index,frames.count-1)]
         index += 1
         guard let next else {throw NSError(domain:SCStreamErrorDomain,code:-3801)}
@@ -563,7 +563,7 @@ private final class SilentPlayer:PCMPlayer {
     func pause(_ value:Bool) {}
     func seek(_ seconds:Int) throws {}
     func stop() {received = []}
-    func enqueue(_ samples:[Float],last:Bool,finished:@escaping ()->Void) throws {received += samples}
+    func enqueue(_ samples:[Float],last:Bool,finished:@escaping (Bool)->Void) throws {received += samples}
 }
 /// Speech wired to the controller (and the guide) the way Companion.setupUI does, reading the
 /// rig's outputs.
@@ -1183,7 +1183,10 @@ func noteVariantTests() {
         for _ in 0..<4 {t.time += 0.5;always.overlayObserved([text],at:t.time)}
     }
     func row(_ id:UUID)->HistoryEntry? {rows(t.rig.archive).first {$0.uuid == id}}
-    let variants = [("Four.","Four"),("It’s four.","it's four"),("Twenty–one, then.","twenty-one then!")]
+    // POST-02: an accented letter can reach the two observers composed ("é") or decomposed
+    // ("e" and a combining accent); both spellings are the same note.
+    let variants = [("Four.","Four"),("It’s four.","it's four"),("Twenty–one, then.","twenty-one then!"),
+                    ("Caf\u{E9} au lait.","cafe\u{301} au lait"),("Cre\u{300}me bru\u{302}le\u{301}e","Cr\u{E8}me br\u{FB}l\u{E9}e.")]
     for (seen,read) in variants {
         precondition(sameNote(seen,read) && seen != read)
         // Try it first, playing by itself; monitoring then accepts the same note in its words.
@@ -1256,7 +1259,38 @@ func noteVariantTests() {
         precondition(rows(t.rig.archive).count == saved + 1 && row(fourth)?.spoken == true)
         t.time += AlwaysOn.sharedWindow + 1
     }
-    print("PASS one note read differently by monitoring and Try it (case, punctuation, apostrophes, dashes) plays once in either order, with one history record marked spoken (VERIFY-02)")
+    print("PASS one note read differently by monitoring and Try it (case, punctuation, apostrophes, dashes, composed or decomposed accents) plays once in either order, with one history record marked spoken (VERIFY-02)")
+}
+
+// POST-01: monitoring plays a note on A; the default output moves to B and the route-change
+// callback has not run yet, so A's request is still the current one. Try it recognized the same
+// note during that playback (B is not approved, so it did not play by itself) and its button
+// names B. A click on it never follows A's ticket: the request it follows must be bound to B, so
+// A's audio can never approve B. It starts a new request on B instead.
+@MainActor
+func tryItClickTicketTests() {
+    let t = SharedRig()
+    defer {t.done()}
+    let rig = t.rig, guide = t.guide, speech = t.speech
+    let a = rig.output!
+    let b = OutputInfo(uid:"CONFERENCE-B",name:"Conference Speaker",kind:.unknown)
+    t.watch()
+    let id = t.record("Four.")
+    precondition(t.monitor("Four.",id) != nil && t.starts == ["Four."],"monitoring plays the note on A")
+    spin(0.1)
+    precondition(speech.playing && speech.output?.uid == a.uid)
+    let ticketA = speech.utterance!.id
+    rig.output = b
+    t.answer("Four.")
+    precondition(guide.tryIt == .heard("Four.",spoken:false) && guide.shownOutput == b,"B is not approved: the button names B")
+    precondition(speech.playing && speech.utterance?.id == ticketA,"the route-change callback has not run yet")
+    guide.playHeard(on:b.uid)
+    precondition(guide.pendingPlay?.ticket != ticketA,"a click that named B never follows A's ticket")
+    precondition(!rig.settings.isApproved(b.uid),"nothing approves B before B's own audio")
+    spin(0.25)
+    precondition(t.starts == ["Four.","Four."] && speech.output?.uid == b.uid,"the click starts a request bound to B")
+    precondition(guide.tryIt == .heard("Four.",spoken:true) && rig.settings.isApproved(b.uid),"B is approved by its own audio")
+    print("PASS a Try it click never follows another output's playback of the same note: it plays on the output it named (POST-01)")
 }
 
 // FINAL-02: the click names output A; the route moves to B before the request reads it.
@@ -1394,12 +1428,13 @@ func bufferedCallTests() {
             fake.inputAddFails = [30]
             fake.process(30,pid:9030,capturing:false)
         }
+        fake.bundleID = "us.zoom.xos"
         let rig = Rig(input:InputActivity(api:fake.api,retryDelays:[60]))
         defer {rig.done()}
-        var running = false
-        rig.always.inputRunning = {running}
         let input = rig.always.input
         rig.always.micSnapshot = {input.state}
+        // The fresh one-time read still works: it names the call (positive attribution only).
+        rig.always.micReadNow = {fake.api.entries()}
         rig.settings.approve(rig.output!)
         rig.launch()
         rig.defaults.set(true,forKey:SetupState.completedKey)
@@ -1420,8 +1455,10 @@ func bufferedCallTests() {
         precondition(speech.playing && speech.buffered && !player.received.isEmpty,"the whole answer is buffered")
         precondition(rig.always.fallbackRunning,"the fallback check runs while that audio plays")
         // The call starts: no Core Audio notice reaches the guard.
-        running = true
-        if !brokenList {fake.capture(30,true)}
+        if brokenList {
+            fake.objects = [31]
+            fake.process(31,pid:9031,capturing:true)
+        } else {fake.capture(30,true)}
         spin(AlwaysOn.fallbackInterval + 0.25)
         precondition(rig.host.log == ["hush"] && !speech.playing,"stopped within the fallback interval")
         precondition(!rig.always.fallbackRunning,"no polling after the answer ended")
@@ -1446,6 +1483,7 @@ func integrationTests() throws {
     sharedNoteBoundaryTests()
     sharedRecordTests()
     noteVariantTests()
+    tryItClickTicketTests()
     confirmedOutputTests()
     doneScreenTests()
     timerTeardownTests()

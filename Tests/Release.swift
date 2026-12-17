@@ -199,10 +199,13 @@ func releaseTests() throws {
 
     // Misaki suffix rules.
     let base = ["cat":"kˈæt","walk":"wˈɔk","stop":"stˈɑp","plan":"plˈæn","that":"ðæt","bus":"bˈʌs","city":"sˈɪɾi",
-                "make":"mˈAk","need":"nˈid","want":"wˈɑnt","sit":"sˈɪt","rate":"ɹˈAt","kiss":"kˈɪs"]
+                "make":"mˈAk","need":"nˈid","want":"wˈɑnt","sit":"sˈɪt","rate":"ɹˈAt","kiss":"kˈɪs",
+                "hop":"hˈɑp","hope":"hˈOp","rat":"ɹˈæt","cry":"kɹˈI","visit":"vˈɪzɪt","eat":"ˈit"]
     let expected = ["cats":"kˈæts","walked":"wˈɔkt","stopped":"stˈɑpt","planned":"plˈænd","that's":"ðæts","that’s":"ðæts",
                     "buses":"bˈʌsᵻz","cities":"sˈɪɾiz","making":"mˈAkɪŋ","needed":"nˈidᵻd","wanted":"wˈɑntᵻd",
-                    "sitting":"sˈɪɾɪŋ","rated":"ɹˈAɾᵻd","kisses":"kˈɪsᵻz","Walks":"wˈɔks"]
+                    "sitting":"sˈɪɾɪŋ","rated":"ɹˈAɾᵻd","kisses":"kˈɪsᵻz","Walks":"wˈɔks",
+                    // Neon audio 5: a silent e before the short form; -ied from -y.
+                    "hoping":"hˈOpɪŋ","hopping":"hˈɑpɪŋ","rating":"ɹˈAɾɪŋ","cried":"kɹˈId","visiting":"vˈɪzɪɾɪŋ","eating":"ˈiɾɪŋ"]
     for (word,phonemes) in expected {precondition(Inflections.phonemes(for:word,base:base) == phonemes,word)}
     for word in ["cat","walkz","xyz","s","it's2"] {precondition(Inflections.phonemes(for:word,base:base) == nil,word)}
     var session = Inflections(base:base)
@@ -770,6 +773,18 @@ func stampSafetyTests() throws {
         var waited = 0.0
         while installer.working && waited < 10 {spin(0.02);waited += 0.02}
         precondition(!installer.working)
+        // Neon audio 3: a repair download that fails says why, and the next refresh keeps it.
+        settle(installer)
+        precondition(installer.phase == .failed(VoiceInstaller.damaged) && VoiceFiles.knownFailed(at:seeded))
+        StubProtocol.offline = true
+        installer.install()
+        waited = 0
+        while installer.working && waited < 10 {spin(0.02);waited += 0.02}
+        let reason = installer.failure
+        precondition(reason != nil && reason != VoiceInstaller.damaged,"the download's own failure shows: \(reason ?? "none")")
+        installer.refresh()
+        precondition(installer.failure == reason,"a refresh keeps it")
+        StubProtocol.offline = false
         try manager.removeItem(at:seeded.deletingLastPathComponent())
     }
     // Neon round 3: two stamp writes at once (the worker's load and the installer's check
@@ -783,6 +798,13 @@ func stampSafetyTests() throws {
         if (try? VoiceFiles.writeStamp(parallel,files2)) == nil {failures.value = true}
     }
     precondition(!failures.value && VoiceFiles.installed(at:parallel,files:files2),"every concurrent stamp write succeeds")
+    // Neon audio 7: intact files whose stamp cannot be written now (a full disk, here a folder
+    // without write access) are not remembered as damaged; the next check succeeds.
+    try manager.removeItem(at:parallel.appendingPathComponent(VoiceFiles.stampName))
+    precondition(chmod(parallel.path,0o500) == 0)
+    precondition(!VoiceFiles.verifyInstall(at:parallel,files:files2) && !VoiceFiles.knownFailed(at:parallel,files:files2),"not remembered as damaged")
+    precondition(chmod(parallel.path,0o700) == 0)
+    precondition(VoiceFiles.verifyInstall(at:parallel,files:files2),"checked again once the stamp can be written")
     let leftovers = try manager.contentsOfDirectory(atPath:parallel.path).filter {$0.hasPrefix(VoiceFiles.stampName + ".tmp")}
     precondition(leftovers.isEmpty,"no temporary stamp files: \(leftovers)")
     try manager.removeItem(at:parallel.deletingLastPathComponent())
@@ -802,6 +824,17 @@ func removalDuringDownloadTests() throws {
     let root = support.appendingPathComponent("Models",isDirectory:true)
     try FileManager.default.createDirectory(at:support,withIntermediateDirectories:true)
     MainActor.assumeIsolated {
+        // Neon audio 4: a finished install unloads the worker before the new files warm up.
+        let fresh = temporaryFolder("repair").appendingPathComponent("Models",isDirectory:true)
+        let repair = VoiceInstaller(root:fresh,makeTransfer:{stubTransfer(files,root:fresh,sources:$0)})
+        var order:[String] = []
+        repair.willRemove = {order.append("unload")}
+        repair.didInstall = {order.append("warm")}
+        repair.install()
+        var finished = 0.0
+        while repair.working && finished < 10 {spin(0.02);finished += 0.02}
+        precondition(order == ["unload","warm"],"unload before warm: \(order)")
+        try? FileManager.default.removeItem(at:fresh.deletingLastPathComponent())
         let installer = VoiceInstaller(root:root,makeTransfer:{stubTransfer(files,root:root,sources:$0)})
         var installed = 0
         installer.didInstall = {installed += 1}

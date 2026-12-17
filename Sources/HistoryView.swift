@@ -12,8 +12,14 @@ final class HistoryModel:ObservableObject {
     @Published private(set) var results:[HistorySession] = []
     @Published private(set) var groups:[HistoryGroup] = []
     @Published var query = "" {
-        didSet {if oldValue != query {refilter()}}
+        didSet {if oldValue != query {queryChanged()}}
     }
+    /// Up to this many answers a search filters at once. A larger history is filtered off the
+    /// main thread once typing pauses, so typing never freezes the window (Neon 4 #2).
+    static let instantLimit = 500
+    static let typingPause = 0.15
+    private var filterWork:DispatchWorkItem?
+    private var filterToken = 0
     @Published var selection:UUID?
     @Published var entry:UUID?
     @Published var editing:UUID?
@@ -116,7 +122,30 @@ final class HistoryModel:ObservableObject {
             }
         }
     }
+    private func queryChanged() {
+        guard sessions.reduce(0,{$0 + $1.answers.count}) > Self.instantLimit else {refilter();return}
+        filterWork?.cancel()
+        filterToken &+= 1
+        let query = self.query, sessions = self.sessions, now = self.now(), token = filterToken
+        let work = DispatchWorkItem {
+            DispatchQueue.global(qos:.userInitiated).async {
+                let results = HistorySearch.filter(sessions,query:query)
+                let groups = HistoryGroup.make(results,now:now)
+                DispatchQueue.main.async { [weak self] in
+                    // A newer query, reload or release replaced this one.
+                    guard let self, self.filterToken == token, self.query == query else {return}
+                    self.results = results
+                    self.groups = groups
+                    self.keepSelection()
+                }
+            }
+        }
+        filterWork = work
+        DispatchQueue.main.asyncAfter(deadline:.now()+Self.typingPause,execute:work)
+    }
     private func refilter() {
+        filterWork?.cancel()
+        filterToken &+= 1
         results = HistorySearch.filter(sessions,query:query)
         groups = HistoryGroup.make(results,now:now())
         keepSelection()
@@ -221,6 +250,8 @@ final class HistoryModel:ObservableObject {
                 let rest = answers.filter {$0.id != id}
                 entry = rest.isEmpty ? nil : rest[min(index,rest.count-1)].id
             }
+            // The question editor of a deleted answer closes, so the arrow keys work again (Neon 4 #7).
+            if editing == id {editing = nil}
             forget(id)
             archive?.delete(id)
         case let .session(id):
@@ -229,6 +260,7 @@ final class HistoryModel:ObservableObject {
                 let rest = list.filter {$0.id != id}
                 selection = rest.isEmpty ? nil : rest[min(index,rest.count-1)].id
             }
+            if let editing, full(id)?.answers.contains(where:{$0.id == editing}) == true {self.editing = nil}
             for item in full(id)?.answers ?? [] {forget(item.id)}
             archive?.delete(session:id)
         }
@@ -278,7 +310,10 @@ func highlighted(_ text:String,_ terms:[String],_ ink:Ink)->AttributedString {
     for term in terms where !term.isEmpty {
         var start = text.startIndex
         while start < text.endIndex,
-              let range = text.range(of:term,options:[.caseInsensitive,.diacriticInsensitive],range:start..<text.endIndex) {
+              let range = text.range(of:term,options:[.caseInsensitive,.diacriticInsensitive,.widthInsensitive],range:start..<text.endIndex) {
+            // A lone combining mark (a dead key) matches nothing visible: an empty match never
+            // moves on, so it ends the search for that term (Neon 4 #2).
+            guard !range.isEmpty else {break}
             if let span = Range(range,in:result) {
                 result[span].backgroundColor = ink.highlight
                 result[span].foregroundColor = ink.ink
@@ -619,7 +654,7 @@ private struct AnswerCard:View {
     }
 
     private var spokenLabel:String {
-        var parts = [HistoryFormat.time(item.created), item.spoken ? "Spoken" : "Not spoken"]
+        var parts = [HistoryFormat.time(item.created), NoteLog.shared.historyLabel(spoken:item.spoken,record:item.uuid)]
         if let topic = item.topic {parts.append("Topic: \(topic)")}
         if let note = item.note {parts.append("Question: \(note)")}
         parts.append(item.text)
@@ -638,7 +673,7 @@ private struct AnswerCard:View {
                         .background(ink.well,in:Capsule())
                 }
                 Spacer(minLength:6)
-                Label(item.spoken ? "Spoken" : "Not spoken",systemImage:item.spoken ? "speaker.wave.2.fill" : "speaker.slash")
+                Label(NoteLog.shared.historyLabel(spoken:item.spoken,record:item.uuid),systemImage:item.spoken ? "speaker.wave.2.fill" : "speaker.slash")
                     .font(.system(size:12)).foregroundStyle(ink.detail).labelStyle(.titleAndIcon)
             }
             if let note = item.note, model.editing != item.id {

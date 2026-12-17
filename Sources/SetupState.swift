@@ -7,6 +7,12 @@ enum SetupState {
     static let completedKey = "setup.completed"
     /// The guide step to resume at after macOS relaunches the app (Screen Recording).
     static let stepKey = "setup.step"
+    /// The launch (`launch` below) in which the guide asked macOS for Screen Recording. Another
+    /// launch's value means the relaunch has happened since: if access is still off then, the
+    /// switch the person sees is most likely an older copy's. Removed when setup completes.
+    static let screenAskedKey = "setup.screenRecordingAsked"
+    /// This run of the app, so the guide can tell a relaunch from the same run.
+    static let launch = UUID().uuidString
     /// CoreAudio device UIDs (kAudioDevicePropertyDeviceUID) the user allowed for
     /// automatic speech. Device IDs change across reboots and reconnects; UIDs do not.
     static let approvedOutputsKey = "autoStart.approvedOutputUIDs"

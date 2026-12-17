@@ -14,7 +14,7 @@ enum SkydiveCompatibility {
     static func installedVersion(pid: pid_t? = nil) -> String? {
         var bundles: [URL] = []
         if let pid, let url = NSRunningApplication(processIdentifier: pid)?.bundleURL { bundles.append(url) }
-        bundles += [Identity.skyPath, Identity.livePath].map {
+        bundles += Identity.knownPaths.map {
             URL(fileURLWithPath: $0).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         }
         for bundle in bundles {
@@ -33,7 +33,7 @@ enum SkydiveCompatibility {
     }
 
     static var installed: Bool {
-        [Identity.skyPath, Identity.livePath].contains { FileManager.default.isExecutableFile(atPath: $0) }
+        Identity.knownPaths.contains { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
     /// Skydive's on-screen windows above ordinary app windows: how many there are and
@@ -73,6 +73,23 @@ struct CompatibilityWatch {
         return strikes >= Self.needed
     }
 
+    /// Checks in a row where the overlay passed but its notes did not parse (Opus F9).
+    private(set) var unparsed = 0
+    /// The overlay itself passes, but a Skydive version other than the tested one shows note
+    /// regions that never parse: its answer format may have changed. `regions`: the last read
+    /// saw notes that did not parse (unmarked answers excluded: they mean the custom
+    /// instructions were reset, which the pill explains). `parsed`: it read a marked answer,
+    /// which resets the count. Neither (nothing on screen) keeps it.
+    mutating func observeNotes(version: String?, regions: Bool, parsed: Bool, dismissed: String?) -> Bool {
+        guard let version, version != SkydiveCompatibility.testedVersion, dismissed != version else {
+            unparsed = 0
+            return false
+        }
+        if parsed { unparsed = 0; return false }
+        guard regions else { return false }
+        unparsed += 1
+        return unparsed >= Self.needed
+    }
 }
 
 /// What Copy diagnostics puts on the clipboard: versions and states only. Never an
@@ -94,6 +111,21 @@ struct Diagnostics {
     var voiceFiles = 0
     var setupCompleted = false
     var location = "Applications"
+    var updatesStarted = false
+    var updatesChecks = false
+    var updatesAutomatic = false
+    var updates = UpdateDiagnostics()
+    /// The status line Settings shows, for Help's list.
+    var updateStatus = ""
+    var updateProblem = false
+    /// What became of the last answer (LastNote): a reason only, never text or time.
+    var lastNote: LastNote?
+    /// The current output's name (Help only, never copied) and whether it is approved.
+    var outputName: String?
+    var outputApproved = false
+    /// The call guard: "on", "off" or "unavailable" (no process could be named as using the
+    /// microphone, so nothing pauses for calls).
+    var callDetection = "on"
 
     static func sysctl(_ name: String) -> String? {
         var size = 0
@@ -110,9 +142,32 @@ struct Diagnostics {
         macOS \(system), \(chip)
         Skydive \(skydiveVersion ?? "not found"), tested with \(SkydiveCompatibility.testedVersion); installed \(yes(skydiveInstalled)), running \(yes(skydiveRunning)), verified \(yes(skydiveVerified))
         Overlay matched: \(yes(overlayMatched)); capture status: \(captureStatus)
-        Screen Recording allowed: \(yes(permission)); monitoring: \(mode)
+        Screen Recording allowed: \(yes(permission)); monitoring: \(mode); call detection: \(callDetection)
         Voice: \(voiceStatus); voice files: \(voiceFiles) of \(VoiceFiles.files.count), revision \(VoiceFiles.shortRevision)
-        Setup completed: \(yes(setupCompleted))
+        Setup completed: \(yes(setupCompleted)); last answer: \(lastAnswerText); output approved: \(outputName == nil ? "unknown" : yes(outputApproved))
+        \(updateText)
+        """
+    }
+
+    /// The last answer's outcome for Copy diagnostics: a reason only (Opus F1).
+    var lastAnswerText: String {
+        switch lastNote?.outcome {
+        case nil: return "none yet"
+        case .spoken?: return "spoken"
+        case .found?: return "found, automatic replies off"
+        case let .skipped(reason)?: return "not spoken (\(reason.rawValue))"
+        }
+    }
+
+    /// Update lines (U30): switches, the last check and its result, what is pending, a rejected
+    /// build and failed installs this launch. No paths.
+    var updateText: String {
+        let on = { (flag: Bool) in flag ? "on" : "off" }
+        let last = updates.lastCheck.map { "\($0.date.formatted(.iso8601)) \(UpdateCopy.result($0.result))" } ?? "never"
+        let rejected = updates.rejected.map { "build \($0.build) on \($0.date.formatted(.iso8601.year().month().day()))" } ?? "none"
+        return """
+        Updates: \(updatesStarted ? "running" : "not started"); daily checks \(on(updatesChecks)), automatic install \(on(updatesAutomatic))
+        Last update check: \(last); pending: \(updates.pending ?? "none"); rejected: \(rejected); failed installs this launch: \(updates.attempts)
         """
     }
 }

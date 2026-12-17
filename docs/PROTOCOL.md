@@ -56,7 +56,7 @@ The app offers the range it speaks. The worker picks the highest version in both
 ## Order, timeouts and stopping
 
 - One request at a time. The app sends the next request only after the reply to the previous one, and every reply carries the request's `id` (the `hello` reply has none). A reply with another id is rejected.
-- The app waits 10 s for `hello`, 60 s for `load` (a first load compiles the model for this Mac and can take several seconds) and 10 s for each `synthesize`. A timeout ends the worker.
+- The app waits 10 s for `hello`, 60 s for `load` (a first load compiles the model for this Mac and can take several seconds) and 25 s for each `synthesize` (a piece full of unusual words on a busy older Mac). A timeout ends the worker.
 - The app checks every `audio` reply: 24 kHz, 1 to 1,440,000 frames, a byte count that matches, finite samples within ±4, and not silent. Anything else is treated as a failure.
 - Stop and Cancel end the worker: the app terminates it and sends SIGKILL after 250 ms if it is still running. The next request starts a fresh worker, which is fast once the model is compiled.
 - The worker exits on its own when stdin closes or the app process ends (a kqueue watch on the parent PID), unloading the model first when it can.

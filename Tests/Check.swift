@@ -158,7 +158,15 @@ struct Check {
         precondition(!c.valid(ticket,since:0,at:1))
         precondition(!c.valid(c.epoch,since:0,at:4.2))
         for i in 1...3 {precondition(c.allowAuto(at:Double(i)))}
-        precondition(!c.allowAuto(at:4) && !c.automatic && c.canStart(at:4))
+        // Opus F4: the echo guard pauses for a minute, automatic replies stay on.
+        precondition(!c.allowAuto(at:4) && c.automatic && c.echoPaused(at:4) && c.canStart(at:4))
+        precondition(!c.allowAuto(at:30) && !c.allowAuto(at:63.9,headphones:true))
+        precondition(c.allowAuto(at:64.1) && !c.echoPaused(at:64.1),"back by itself after a minute")
+        for i in 1...2 {precondition(c.allowAuto(at:64.1+Double(i)))}
+        precondition(!c.allowAuto(at:67))
+        c.resumeEcho()
+        precondition(c.allowAuto(at:68) && c.allowAuto(at:69) && c.allowAuto(at:70),"Resume: counting starts over")
+        for i in 1...10 {precondition(c.allowAuto(at:70+Double(i)/10,headphones:true),"known headphones are exempt")}
         for i in 1...3 {c.failed(at:Double(i))}
         precondition(!c.canStart(at:5))
         c.automatic = true
@@ -333,11 +341,17 @@ struct Check {
         case "cold": try coldLoads(Int(CommandLine.arguments.dropFirst(2).first ?? "3") ?? 3)
         case "idle": try idleSample()
         case "integration": try integrationTests()
+        case "updates": try updateTests()
+        case "round3": try round3Tests()
+        case "round4": try round4Tests()
         default:
             try test()
             try alwaysOnTests()
             try historyTests()
             try integrationTests()
+            try updateTests()
+            try round3Tests()
+            try round4Tests()
         }
     }
 }
@@ -362,7 +376,7 @@ private final class FakePlayer: PCMPlayer {
     var received: [Float] = []
     var stops = 0
     func stop() {stops += 1}
-    func enqueue(_ samples:[Float],last:Bool,finished:@escaping ()->Void) throws { received += samples }
+    func enqueue(_ samples:[Float],last:Bool,finished:@escaping (Bool)->Void) throws { received += samples }
 }
 // Neon C3, C4, C6: an engine that stops by itself ends the request; no chunk exceeds
 // what the worker takes; a second answer during the first warm-up keeps the load.

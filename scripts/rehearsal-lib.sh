@@ -111,3 +111,46 @@ restore_domain() {
   esac
   return 0
 }
+
+# start_server <port> <folder> <log>: Python's http.server on 127.0.0.1 only, started directly
+# (not in a subshell), so `server_pid` is Python itself and stop_server stops exactly it (U39).
+# Returns 1 if it did not start.
+start_server() {
+  server_pid=""
+  python3 -m http.server "$1" --bind 127.0.0.1 --directory "$2" > "$3" 2>&1 &
+  server_pid=$!
+  server_port=$1
+  local i
+  for i in $(seq 1 50); do
+    if curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$1/"; then return 0; fi
+    kill -0 "$server_pid" 2>/dev/null || return 1
+    sleep 0.1
+  done
+  return 1
+}
+
+# server_running <port>: a Python http.server with exactly this port and binding runs. Matches
+# the whole "http.server <port> --bind 127.0.0.1" command, never a substring of another port.
+server_running() {
+  [[ $1 =~ ^[0-9]+$ ]] || return 1
+  pgrep -f "http\.server $1 --bind 127\.0\.0\.1( |$)" >/dev/null 2>&1
+}
+
+# stop_server <pid> <port>: stops that process, waits for it, and fails if a server for that
+# port is still running.
+stop_server() {
+  local pid=$1 port=$2 i
+  if [[ $pid =~ ^[0-9]+$ ]]; then
+    kill "$pid" 2>/dev/null || true
+    for i in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill -9 "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  ! server_running "$port"
+}
+
+# plist_set <plist> <key> <type> <value>: Set, or Add when the key is missing (Info.plist
+# already carries some of the keys a rehearsal copy changes).
+plist_set() {
+  /usr/libexec/PlistBuddy -c "Set :$2 $4" "$1" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :$2 $3 $4" "$1"
+}

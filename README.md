@@ -98,15 +98,17 @@ You need a Mac with Apple silicon and macOS 26 or later, the ChatGPT app for Mac
 <br>
 
 - **Voice.** Downloads the Kokoro voice files from Hugging Face ([FluidInference/kokoro-82m-coreml](https://huggingface.co/FluidInference/kokoro-82m-coreml), Apache-2.0, pinned revision `006395f`). Every file is checked against a fixed SHA-256 before it is used. If you already have the same files, choose **Use files you already have…**.
-- **Screen Recording.** macOS asks for this because Skydive shows answers in overlay windows. Skydive Voice reads only Skydive's overlay windows, never the rest of your screen, and saves or uploads no images. macOS may ask you to quit and reopen; the guide continues where it stopped.
+- **Screen Recording.** macOS asks for this because Skydive shows answers in overlay windows. Skydive Voice reads only Skydive's overlay windows, never the rest of your screen, and saves or uploads no images. The step checks by itself and moves on once access is on. macOS may ask you to quit and reopen; the guide continues where it stopped. If System Settings shows the switch on but access still fails after reopening, the switch most likely belongs to an older copy, and the step offers a one-click reset for Skydive Voice only.
 - **Instruction.** Copy the instruction and paste it at the end of ChatGPT Settings > Skydive > Custom instructions (not the general custom instructions). It syncs to Skydive on your other Macs.
-- **Test** the voice, then **Try it**: ask Skydive "What is two plus two?" and hear the answer.
-- **Done.** Choose whether to save history, open at login and speak automatically when Skydive opens. All three are on by default and can be changed in Settings > General.
+- **Test** the voice, then **Try it**: ask Skydive "What is two plus two?". The step shows **Answer seen** once the marked answer is on screen and **Voice confirmed** once you hear it on your output (or click **I heard it** if the app couldn't tell). If Skydive answers without the marker, the step says so within a few seconds and offers **Copy instruction**; a ChatGPT update can reset Skydive's custom instructions.
+- **Done.** Four choices: save history, open at login, speak automatically when Skydive opens, and install updates automatically. All four are on by default and can be changed in Settings > General.
+
+**Finish later** closes the guide and keeps setup unfinished; **Finish Setup…** in the menu continues where you stopped. **Skip this step** moves on to the next step.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/setup-done-dark.png">
-    <img src="docs/images/setup-done-light.png" width="420" alt="The Setup Guide's last step: Save history, Open at login and Speak automatically when Skydive opens, all on">
+    <img src="docs/images/setup-done-light.png" width="420" alt="The Setup Guide's last step: Save history, Open at login, Speak automatically when Skydive opens and Install updates automatically, all on">
   </picture>
 </p>
 
@@ -129,7 +131,7 @@ While speaking, a small playback pill shows the answer with pause, skip back and
 <br>
 
 - **Outputs.** Automatic speech plays only on outputs you approved. The first time on a new output, click **Speak here** in the menu or in Settings. Built-in and display speakers remind you that people nearby will hear answers, and so does any Bluetooth or USB output, because the app can't tell headphones from a speaker there. Only wired headphones are approved by the Setup Guide's voice test alone. Switching to an output you haven't approved pauses automatic speech, and switching back resumes it. Settings > Playback lists approved outputs, each with Remove.
-- **Calls and recordings.** While another app uses the microphone, automatic speech pauses and answers are kept for replay. Only Skydive's own listening is exempt; a voice conversation in the ChatGPT app pauses it too. **Allow anyway for this session** lifts the pause until Skydive quits. **Always allow while &lt;app&gt; uses the mic** stores that app, so recorders and streaming tools never pause it. Settings > General lists allowed apps with Remove, and **Pause while another app uses the mic** turns the check off.
+- **Calls.** Automatic speech pauses only during calls: while FaceTime, Phone, Zoom, Microsoft Teams, Webex, Slack, Discord, WhatsApp, Telegram, Signal, Messenger, Tuple, Around or a browser (for web calls such as Google Meet) uses the microphone. Answers are kept for replay. Skydive's own listening, Siri and Dictation, recorders and streaming tools such as OBS, and dictation apps never pause it. **Allow anyway for this session** lifts the pause for that one call. **Always allow while &lt;app&gt; uses the mic** stores that call app; Settings > General lists allowed apps with Remove, and **Pause during calls** turns the check off.
 - **Other pauses.** After three automatic replies within a minute, the next one pauses automatic speech, in case Skydive is hearing itself. Locking the Mac, sleep and the screensaver turn monitoring off; after unlock it comes back for the same Skydive session. If you turn automatic replies off yourself, they stay off until Skydive quits and opens again.
 - **Manual mode.** **Start in manual mode** collects marked answers silently. **Replay last answer** and **Recent answers** in the menu play them.
 
@@ -161,7 +163,16 @@ The optional topic instruction (Settings > Setup > Optional topic labels) asks S
 
 ## Updates
 
-Skydive Voice updates itself with [Sparkle](https://sparkle-project.org). Updates are Developer ID signed and notarized by Apple, and every update and the update feed carry an EdDSA signature the app checks against the key built into it. Choose **Check for Updates…** in the menu or in Settings > About any time.
+Skydive Voice updates itself with [Sparkle](https://sparkle-project.org). Once a day it checks this repository's releases. A new version downloads in the background and installs when you're not using Skydive and nothing is playing. Then Skydive Voice restarts in a few seconds.
+
+- When an update is ready, the menu shows **Update to** the new version, the menu bar icon gets a small dot, and the button at the bottom of Settings turns teal. Click any of them to install it. If an answer is playing, a call is on or Skydive's panel is open, it waits until that ends and says so.
+- Two switches in Settings > General > Updates: **Check for updates daily** and **Install updates automatically**. With automatic install off, Skydive Voice only tells you about an update, and you decide when to install it.
+- Quitting Skydive Voice also installs an update that is ready.
+- Your settings, History, approved outputs, voice files, Open at login and the Screen Recording permission stay as they are. Only the app itself is replaced.
+- If an update can't be downloaded or installed, nothing changes and your version keeps working. Skydive Voice tries again later.
+- Updates are Developer ID signed and notarized by Apple, and every update and the update feed carry an EdDSA signature the app checks against the key built into it. An update that fails that check is never installed.
+
+Choose **Check for Updates** at the bottom of Settings, or **Check for Updates…** in the menu, any time.
 
 Want an email when a new version ships, for example after a Skydive update breaks something? Sign up for [update alerts](https://moelueker.com/tools/skydive-voice?utm_source=github&utm_medium=readme&utm_campaign=skydive-voice#update-alerts). No other emails. You can also watch this repository's releases.
 
@@ -208,7 +219,9 @@ Apple silicon, macOS 26 SDK, Swift 6.2 (Xcode 26.2 or later) and an Apple Develo
 
 The pictures in this README come from the app's own views: run `./build.sh snapshots`, then `scripts/readme-media/render.sh` (needs ffmpeg).
 
-Releases: `scripts/release.sh VERSION` builds, signs with Developer ID, notarizes, staples and writes the disk images and the signed appcast to `dist/VERSION` (`--prepare-only` stops before notarization; a later full run replaces that output, and a notarized release is never deleted by the script). It needs release notes in `docs/release-notes/VERSION.txt`, a build number above the live feed's, and a notarytool keychain profile (an App Store Connect API key or an app-specific password; the script prints both commands when the profile is missing). `scripts/rehearse-update.sh` rehearses a full Sparkle update on localhost under a separate bundle identifier (an update with a wrong signature must be rejected; the genuine one must install and keep preferences and an enabled login item), and `scripts/verify-release.sh VERSION` checks a published release.
+Releases: `scripts/release.sh VERSION` builds, signs with Developer ID, notarizes, staples and writes the disk images and the signed appcast to `dist/VERSION` (`--prepare-only` stops before notarization; a later full run replaces that output, and a notarized release is never deleted by the script). It needs release notes in `docs/release-notes/VERSION.txt`, a build number above the live feed's, and a notarytool keychain profile (an App Store Connect API key or an app-specific password; the script prints both commands when the profile is missing). `scripts/rehearse-update.sh` rehearses every update path on localhost under a separate bundle identifier with a throwaway signing key (from the live 1.0.0 for each first-run update choice, from 1.0.0 straight to the newest build, a wrong update or feed signature, an automatic install held while a window is open, a remembered critical update, a click, a read-only folder, a folder made read-only after staging (a click waits, then installs once it is writable), and an install on quit), and requires preferences, History, voice files and an enabled login item to be kept, and `scripts/verify-release.sh VERSION` checks a published release.
+
+Publishing an update: `scripts/publish-update.sh VERSION` does the whole release in one run. It reads its settings from `internal/publish.env` (copy `scripts/publish.env.example`) and refuses to start without the Sparkle key backup, which it only checks for size and never opens. Then it runs the tests and the update rehearsal, builds and notarizes with `release.sh`, and commits the source to a clone of this repository as one snapshot with the same tree as the source commit, a noreply author and no private text. It pushes the commit and the tag together, uploads both disk images to a draft release, adds the signed feed last, checks every file by size and SHA-256, publishes and runs `verify-release.sh`. `--dry-run` changes nothing on GitHub and prints what it would do. `--resume` continues after an interruption. `--critical` marks the update critical. If something fails after publishing, it prints how to roll back. `scripts/test-publish.sh` (part of `./build.sh test`) runs it against stand-ins for GitHub.
 
 </details>
 

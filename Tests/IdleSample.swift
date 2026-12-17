@@ -59,12 +59,29 @@ func idleSample() throws {
     precondition(!always.probeRunning)
     always.watcher.stop()
 
+    // Updates (U13): nothing staged adds no timer, observer or read, only a comparison when the
+    // icon refreshes. Staged with Skydive closed, it installs through the block after the 1 s
+    // settle; the settle is its only timer (no probe without a Skydive process).
+    let updates = UpdateModel(store:UpdateStore(defaults:defaults),runningBuild:6,runningVersion:"1.0.1")
+    var reads = 0
+    updates.host.snapshot = {_ in reads += 1;return SafeSnapshot()}
+    updates.host.automatic = {true}
+    measure("updates, nothing staged (icon refresh every 0.5 s)",0.5) {updates.reevaluateSoon()}
+    precondition(reads == 0 && !updates.probeRunning && !updates.watchingWindows,"nothing staged: no reads, no probe, no observers")
+    var calls = 0
+    updates.staged(UpdateOffer(build:7,version:"1.0.2",critical:false,found:Date())) {calls += 1}
+    precondition(!updates.probeRunning,"no probe with Skydive closed")
+    RunLoop.main.run(until:Date(timeIntervalSinceNow:1.5))
+    precondition(calls == 1 && !updates.probeRunning && !updates.watchingWindows,"installed through the block after the settle")
+    updates.willTerminate()
+    print("updates staged with Skydive closed: installed after the settle, \(reads) gate reads, no probe")
+
     let pid = getpid()
-    measure("hidden (stage 1 probe, 1.5 s)",AlwaysOn.probeInterval) {_ = OverlayProbe.visible(pid)}
+    measure("hidden (stage 1 probe, 1.5 s)",AlwaysOn.probeInterval) {_ = OverlayProbe.visibility(pid)}
     var ticks = 0
     measure("old hidden (window list 0.4 s + tick 0.5 s)",0.1) {
         ticks += 1
-        if ticks % 4 == 0 {_ = OverlayProbe.visible(pid)}
+        if ticks % 4 == 0 {_ = OverlayProbe.visibility(pid)}
         if ticks % 5 == 0 {_ = Identity.sky();_ = CGPreflightScreenCaptureAccess();_ = outputDevice()}
     }
     let image = Check.fixture([(Check.sample,500,400)])

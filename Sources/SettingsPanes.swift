@@ -44,6 +44,7 @@ struct SettingsHeading:View {
 
 struct GeneralPane:View {
     @ObservedObject var general:GeneralSettings
+    @ObservedObject var updates:UpdateModel
     let ink:Ink
     @State private var confirmClear = false
     @State private var shorter:HistoryKeep?
@@ -72,9 +73,12 @@ struct GeneralPane:View {
                     .font(.system(size:13)).foregroundStyle(ink.detail).fixedSize(horizontal:false,vertical:true)
                     .padding(.leading,31).padding(.bottom,14).padding(.top,-6)
                 SettingsRule(ink:ink)
-                SettingsRow(ink:ink,symbol:"mic.slash",title:"Pause while another app uses the mic") {
-                    Toggle("Pause while another app uses the mic",isOn:$general.pauseForMic).labelsHidden()
+                SettingsRow(ink:ink,symbol:"phone",title:SettingsCopy.pauseForCalls) {
+                    Toggle(SettingsCopy.pauseForCalls,isOn:$general.pauseForMic).labelsHidden()
                 }
+                Text(SettingsCopy.pauseForCallsHint)
+                    .font(.system(size:13)).foregroundStyle(ink.detail).fixedSize(horizontal:false,vertical:true)
+                    .padding(.leading,31).padding(.bottom,14).padding(.top,-6)
                 if !general.micAllowed.isEmpty {micAllowList}
             }
             SettingsHeading(ink:ink,title:"History").padding(.top,6)
@@ -128,12 +132,16 @@ struct GeneralPane:View {
                 Text("History stays on this Mac and isn’t included in Time Machine backups. Audio and screen images are never saved.")
                     .fixedSize(horizontal:false,vertical:true)
             }.font(.system(size:14)).foregroundStyle(ink.detail).padding(.horizontal,4)
+            SettingsHeading(ink:ink,title:"Updates").padding(.top,6)
+            UpdatesCard(general:general,updates:updates,ink:ink)
         }
         .toggleStyle(VoiceSwitch(ink:ink))
         .onAppear {general.refreshLogin()}
+        // Back from System Settings > Login Items: the notice shows what is true now (Neon 3).
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) {_ in general.refreshLogin()}
     }
 
-    // Apps that never pause automatic speech (recorders, streaming tools).
+    // Call apps that never pause automatic speech ("Always allow").
     private var micAllowList:some View {
         VStack(alignment:.leading,spacing:0) {
             Text("Always allowed").font(.system(size:13,weight:.semibold)).foregroundStyle(ink.detail)
@@ -167,22 +175,82 @@ struct GeneralPane:View {
     }
 }
 
+// MARK: - Updates
+
+/// Settings > General > Updates (U25): the two switches, the one-time 1.0.1 note (U22) and the
+/// status line, never "up to date" without a check that found nothing (U27).
+struct UpdatesCard:View {
+    @ObservedObject var general:GeneralSettings
+    @ObservedObject var updates:UpdateModel
+    let ink:Ink
+    var body:some View {
+        card.onAppear {updates.noticeSeen()}
+    }
+    private var card:some View {
+        SettingsCard(ink:ink) {
+            if updates.notice {
+                HStack(alignment:.top,spacing:9) {
+                    Image(systemName:"info.circle").foregroundStyle(ink.accent).frame(width:21).accessibilityHidden(true)
+                    Text(UpdateCopy.notice).font(.system(size:13)).fixedSize(horizontal:false,vertical:true)
+                }.padding(.vertical,12)
+                SettingsRule(ink:ink)
+            }
+            SettingsRow(ink:ink,symbol:"arrow.triangle.2.circlepath",title:UpdateCopy.checksTitle) {
+                Toggle(UpdateCopy.checksTitle,isOn:$general.checkDaily).labelsHidden()
+            }
+            SettingsRule(ink:ink)
+            SettingsRow(ink:ink,symbol:"arrow.down.circle",title:UpdateCopy.installTitle) {
+                Toggle(UpdateCopy.installTitle,isOn:Binding(get:{general.checkDaily && general.installUpdates},
+                                                         set:{general.installUpdates = $0}))
+                    .labelsHidden().disabled(!general.checkDaily)
+            }
+            Text(general.checkDaily ? UpdateCopy.installHint : UpdateCopy.checksOffHint)
+                .font(.system(size:13)).foregroundStyle(ink.detail).fixedSize(horizontal:false,vertical:true)
+                .padding(.leading,31).padding(.bottom,14).padding(.top,-6)
+            SettingsRule(ink:ink)
+            // The same setting as Update complete's "Show this after updates" checkbox.
+            SettingsRow(ink:ink,symbol:"sparkles",title:UpdateCompleteCopy.showAfterSetting) {
+                Toggle(UpdateCompleteCopy.showAfterSetting,isOn:$updates.showAfterUpdates).labelsHidden()
+            }
+            SettingsRule(ink:ink)
+            HStack(alignment:.top,spacing:10) {
+                Image(systemName:updates.phase.showsUpdate ? "arrow.down.circle.fill" : "clock")
+                    .frame(width:21).foregroundStyle(updates.phase.showsUpdate ? ink.accent : ink.detail).accessibilityHidden(true)
+                Text(UpdateCopy.status(updates.state)).font(.system(size:13)).foregroundStyle(ink.detail)
+                    .fixedSize(horizontal:false,vertical:true)
+            }.padding(.vertical,13).accessibilityElement(children:.combine)
+        }.toggleStyle(VoiceSwitch(ink:ink))
+    }
+}
+
 // MARK: - About
 
 struct AboutPane:View {
     let ink:Ink
     var version = AppInfo.version
     var open:(URL)->Void = {NSWorkspace.shared.open($0)}
-    /// Sparkle's Check for Updates, the same action as the menu item. Updates run only
-    /// from Applications once setup is done or skipped; until then the button is off.
-    var canCheckForUpdates = false
-    var checkForUpdates:()->Void = {}
+    /// The update status line, as Settings > General shows it (U27). The update button itself
+    /// lives at the bottom of Settings and in the menu.
+    var updateStatus = "Not checked yet."
+    /// This version's release notes and up to three earlier ones, for What's new (nil: none).
+    var notes: ReleaseNotesPage? = nil
+    /// What's new was opened: the menu's row goes.
+    var openedNotes: () -> Void = {}
+    @State var showingNotes = false
 
     var body:some View {
         Group {
             SettingsCard(ink:ink) {
                 SettingsRow(ink:ink,symbol:"info.circle",title:"Version") {
-                    Text(version).monospacedDigit().foregroundStyle(ink.detail).textSelection(.enabled)
+                    HStack(spacing:14) {
+                        if let notes {
+                            Button {showingNotes = true;openedNotes()} label:{Text("What’s new")}
+                                .buttonStyle(.plain).font(.system(size:14,weight:.medium)).foregroundStyle(ink.accent)
+                                .help("What’s new in \(notes.current.version) and earlier updates")
+                                .accessibilityLabel("What’s new in \(notes.current.version)")
+                        }
+                        Text(version).monospacedDigit().foregroundStyle(ink.detail).textSelection(.enabled)
+                    }
                 }
                 updatesRow
                 SettingsRule(ink:ink)
@@ -205,7 +273,7 @@ struct AboutPane:View {
                     Image(systemName:"lock.shield").frame(width:21).foregroundStyle(ink.detail).accessibilityHidden(true)
                     VStack(alignment:.leading,spacing:6) {
                         Text("Private on this Mac").font(.system(size:15,weight:.semibold))
-                        Text("Everything stays on this Mac. No account, and nothing is uploaded. The voice runs locally, and the app reads only Skydive’s marked notes.")
+                        Text(AboutCopy.privacy)
                             .font(.system(size:14)).foregroundStyle(ink.detail).lineSpacing(2)
                             .fixedSize(horizontal:false,vertical:true)
                     }
@@ -215,6 +283,9 @@ struct AboutPane:View {
                 .font(.system(size:12)).foregroundStyle(ink.detail).fixedSize(horizontal:false,vertical:true)
                 .padding(.horizontal,4)
         }
+        .sheet(isPresented:$showingNotes) {
+            if let notes {WhatsNewView(page:notes,ink:ink) {showingNotes = false}}
+        }
     }
 
     private func link(_ title:String,symbol:String,_ url:URL)->some View {
@@ -223,15 +294,17 @@ struct AboutPane:View {
             .accessibilityAddTraits(.isLink).accessibilityHint(Links.label(url))
     }
 
-    // MARK: Check for Updates
+    // MARK: Updates
     @ViewBuilder private var updatesRow:some View {
         SettingsRule(ink:ink)
-        SettingsRow(ink:ink,symbol:"arrow.triangle.2.circlepath",title:"Updates") {
-            Button("Check for Updates…") {checkForUpdates()}
-                .buttonStyle(CapsuleAction(ink:ink)).disabled(!canCheckForUpdates)
-                .help(canCheckForUpdates ? "Signed updates from the GitHub releases"
-                                         : "Available once Skydive Voice runs from Applications and setup is done")
-        }
+        HStack(alignment:.top,spacing:10) {
+            Image(systemName:"arrow.triangle.2.circlepath").frame(width:21).foregroundStyle(ink.detail).accessibilityHidden(true)
+            VStack(alignment:.leading,spacing:3) {
+                Text("Updates")
+                Text(updateStatus).font(.system(size:13)).foregroundStyle(ink.detail).fixedSize(horizontal:false,vertical:true)
+            }
+            Spacer(minLength:0)
+        }.padding(.vertical,13).accessibilityElement(children:.combine)
     }
 }
 
@@ -245,4 +318,16 @@ private struct AppIcon:View {
             Image(systemName:"app.dashed").font(.system(size:15)).foregroundStyle(.secondary)
         }
     }
+}
+
+/// About's privacy line. Answers and history never leave the Mac; the daily update check is the
+/// one thing that goes online, so the line says so (Neon 3).
+/// The call guard's setting (lead decision, fix round 2): only calls pause automatic speech.
+enum SettingsCopy {
+    static let pauseForCalls = "Pause during calls"
+    static let pauseForCallsHint = "Automatic replies wait while FaceTime, Zoom, Teams or another call app uses the mic. Recorders, dictation and Skydive’s own listening never pause them."
+}
+
+enum AboutCopy {
+    static let privacy = "Your answers and history stay on this Mac. No account, and nothing is uploaded. The voice runs locally, and the app reads only Skydive’s marked notes. Once a day it asks GitHub for a newer version, unless you turn update checks off in General."
 }

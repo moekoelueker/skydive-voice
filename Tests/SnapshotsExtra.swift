@@ -43,7 +43,7 @@ func extraSnapshots(prefs:Preferences,display:Display,keys:Shortcuts,icon:NSImag
         try render(SettingsView(prefs:prefs,display:display,keys:keys,icon:icon,page:3,general:general,version:"1.0.0 (5)")
             .frame(width:542,height:652),tag+"-general",dark:dark)
         display.service = .init()
-        try render(SettingsView(prefs:prefs,display:display,keys:keys,icon:icon,page:4,general:general,version:"1.0.0 (5)",updatesAvailable:true)
+        try render(SettingsView(prefs:prefs,display:display,keys:keys,icon:icon,page:4,general:general,version:"1.0.0 (5)")
             .frame(width:542,height:652),tag+"-about",dark:dark)
     }
     // Mic pause with both actions, and the always-allowed list.

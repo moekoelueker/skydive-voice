@@ -1,0 +1,4 @@
+Updates now install by themselves when you’re not using Skydive.
+Updates download and install by themselves when nothing is playing, and keep your settings, history and voice.
+Automatic replies pause only during calls now, not while recorders or dictation use the microphone.
+If Skydive stops marking its answers, for example after a ChatGPT update, Skydive Voice tells you and helps you fix it.

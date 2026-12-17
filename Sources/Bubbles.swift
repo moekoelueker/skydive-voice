@@ -66,8 +66,45 @@ enum BubbleReader {
                 frame.sizes[value,default:[]].insert(crop.width)
             } else {
                 frame.unmarkedWidths.insert(crop.width)
-                if text.isEmpty || text.lowercased().contains("reply") || text.lowercased().contains("voice note") || text.contains("[[") || text.contains("]]") {frame.occupied = true}
+                let lower = text.lowercased()
+                if text.isEmpty || lower.contains("reply") || lower.contains("voice note") || text.contains("[[") || text.contains("]]") {frame.occupied = true}
+                switch classify(text) {
+                case .partial: frame.partial = true
+                case .filtered: frame.filtered.insert(text)
+                case .unmarked: frame.unmarked.insert(text)
+                case .other: break
+                }
             }
+    }
+
+    /// What a note that did not parse is (LastNote, Opus F1). Only the reason is ever kept, never
+    /// the text: a marked answer still arriving (`partial`), a complete marked answer that was
+    /// refused because it looks like a code, password or link or is too long (`filtered`), an
+    /// answer-like note without any marker (`unmarked`, the sign that Skydive's custom
+    /// instructions were reset), or anything else (a status line, a label, unreadable).
+    enum Unparsed:Equatable {case partial, filtered, unmarked, other}
+    static func classify(_ raw:String)->Unparsed {
+        let lines = raw.split(whereSeparator:\.isNewline)
+            .map {$0.split(whereSeparator:\.isWhitespace).joined(separator:" ")}.filter {!$0.isEmpty}
+        guard !lines.isEmpty else {return .other}
+        let text = lines.joined(separator:" ")
+        let start = #"^(?:voice (?:reply|note)\s*:|\[\[)"#
+        // The marker may follow a topic line.
+        let body = lines.count > 1 && lines[0].range(of:#"^t[o0]p[i1l]c\s*[:;]"#,options:[.regularExpression,.caseInsensitive]) != nil
+            ? lines[1...].joined(separator:" ") : text
+        if body.range(of:start,options:[.regularExpression,.caseInsensitive]) != nil {
+            let ended = body.range(of:#"\s+end (?:reply|note)[.!]?$"#,options:[.regularExpression,.caseInsensitive]) != nil
+                || (body.hasPrefix("[[") && body.hasSuffix("]]"))
+            return ended ? .filtered : .partial
+        }
+        let lower = text.lowercased()
+        guard !lower.contains("voice reply"), !lower.contains("voice note"), !lower.contains("end reply"), !text.contains("[["),
+              !text.contains("]]") else {return .other}
+        let words = text.split(separator:" ")
+        guard words.count >= 4, text.rangeOfCharacter(from:.letters) != nil,
+              lower.range(of:#"^(?:done|all done|completed|working on it|opening|clicking|typing|one moment|listening|thinking|searching|reading|looking)\b"#,
+                          options:.regularExpression) == nil else {return .other}
+        return .unmarked
     }
 
     static func recognize(_ image: CGImage) throws -> String {
@@ -102,11 +139,11 @@ enum BubbleReader {
     static func parse(_ raw: String) -> String? { parseMarked(raw)?.answer }
 
     // Topic grammar, the one place it is defined:
-    //   line 1:  "Topic:" label            (label 1...120 characters, one OCR line)
-    //   line 2+: one complete marked reply  ("Voice reply: ... End reply." or "[[...]]"),
-    //            and line 2 must start with the marker.
+    //   line 1:  "Topic:" label            (label 1...120 characters, one or two OCR lines)
+    //   then:    one complete marked reply  ("Voice reply: ... End reply." or "[[...]]"),
+    //            and its first line must start with the marker.
     // Only that exact shape yields a topic. "Topic:" anywhere else (inside the
-    // markers, mid-line, or wrapped onto two lines) is ordinary text: inside the
+    // markers, mid-line, or wrapped onto three lines) is ordinary text: inside the
     // markers it stays part of the answer, outside them the note does not parse
     // and stays silent. The topic is never part of the returned answer, so it is
     // never spoken. A label that looks like a secret or link is dropped and the
@@ -115,11 +152,16 @@ enum BubbleReader {
         let lines = raw.split(whereSeparator: \.isNewline)
             .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
             .filter { !$0.isEmpty }
+        let marker = #"^(?:voice (?:reply|note)\s*:|\[\[)"#
         if lines.count >= 2,
-           let label = lines[0].range(of: #"^t[o0]p[i1l]c\s*[:;]\s*"#, options: [.regularExpression, .caseInsensitive]),
-           lines[1].range(of: #"^(?:voice (?:reply|note)\s*:|\[\[)"#, options: [.regularExpression, .caseInsensitive]) != nil,
-           let answer = parseReply(lines[1...].joined(separator: " ")) {
-            return Marked(answer: answer, topic: cleanTopic(String(lines[0][label.upperBound...])))
+           let label = lines[0].range(of: #"^t[o0]p[i1l]c\s*[:;]\s*"#, options: [.regularExpression, .caseInsensitive]) {
+            // The label may wrap onto a second OCR line (Neon core 7): the marker then starts line 3.
+            for first in [1, 2] where first < lines.count
+                && lines[first].range(of: marker, options: [.regularExpression, .caseInsensitive]) != nil {
+                guard let answer = parseReply(lines[first...].joined(separator: " ")) else { break }
+                let topic = ([String(lines[0][label.upperBound...])] + lines[1..<first]).joined(separator: " ")
+                return Marked(answer: answer, topic: cleanTopic(topic))
+            }
         }
         return parseReply(lines.joined(separator: " ")).map { Marked(answer: $0, topic: nil) }
     }
@@ -131,6 +173,8 @@ enum BubbleReader {
     }
     // Credentials, links and long digit runs. Shared by answers and topics.
     static let secrets = #"(?i)(voice reply|voice note|end reply|end note|https?://|www\.|pass[ _-]?(?:word|code)|verification[ _-]?code|api[ _-]?key|one.time[ _-]?code|(?<![\p{L}\p{N}])(?:otp|pin|bearer|(?:access|auth|refresh)[ _-]?token|login[ _-]?code|private[ _-]?key|client[ _-]?secret)(?![\p{L}\p{N}])|\bsk-[a-z0-9_-]{6,}|\b(?:[0-9][ -]?){5,}[0-9]\b|\[\[|\]\])"#
+
+    static let dates = #"\b(?:19|20)[0-9]{2}(?:-(?:19|20)[0-9]{2}|-[01][0-9]-[0-3][0-9])\b"#
 
     static func parseReply(_ text: String) -> String? {
         guard text.count <= 225 else {return nil}
@@ -145,8 +189,13 @@ enum BubbleReader {
             guard text[start].lowercased().contains("note") == text[end].lowercased().contains("note") else {return nil}
             s = String(text[start.upperBound..<end.lowerBound])
         }
+        // Dates and year ranges ("2026-12-16", "2025-2026") are not codes (Neon core 7); the
+        // secrets rule is the one shared with topics.
+        let checked = s.replacingOccurrences(of: dates, with: "date", options: .regularExpression)
         guard !s.contains("[["), !s.contains("]]"), (1...180).contains(s.count), s.rangeOfCharacter(from: .alphanumerics) != nil,
-              s.range(of: #"(?i)(voice reply|voice note|end reply|end note|https?://|www\.|pass[ _-]?(?:word|code)|verification[ _-]?code|api[ _-]?key|one.time[ _-]?code|(?<![\p{L}\p{N}])(?:otp|pin|bearer|(?:access|auth|refresh)[ _-]?token|login[ _-]?code|private[ _-]?key|client[ _-]?secret)(?![\p{L}\p{N}])|\bsk-[a-z0-9_-]{6,}|\b(?:[0-9][ -]?){5,}[0-9]\b|^(done|all done|completed|working on it|opening|clicking|typing|one moment)\b)"#, options: .regularExpression) == nil else { return nil }
+              checked.range(of: secrets, options: .regularExpression) == nil,
+              s.range(of: #"(?i)^(done|all done|completed|working on it|opening|clicking|typing|one moment)\b"#, options: .regularExpression) == nil
+        else { return nil }
         return s
     }
 }
@@ -154,7 +203,9 @@ enum BubbleReader {
 // This cache keeps only a process-randomized hash of the last set of crops.
 // Two real Vision reads are required before any scan may skip recognition.
 struct CropCache {
-    private var fingerprint: Int?
+    /// The hash of the last crops (nil: none yet, or they could not be drawn). Scans hand it to
+    /// ReplyGate in Frame.fingerprint.
+    private(set) var fingerprint: Int?
     private var repeats = 0
     private var refreshed = -Double.infinity
     mutating func maySkip(_ crops:[CGImage],ids:[UInt32],at t:Double) -> Bool {

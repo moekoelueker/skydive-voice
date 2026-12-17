@@ -9,9 +9,12 @@ import Darwin
 @MainActor
 final class FakeObserver:SetupObserving {
     var answer:((String)->Void)?
+    var unmarked:(()->Void)?
     var timeout:((TryItProblem?)->Void)?
     var starts = 0, cancels = 0
-    func start(onAnswer:@escaping (String)->Void,onTimeout:@escaping (TryItProblem?)->Void) {starts += 1;answer = onAnswer;timeout = onTimeout}
+    func start(onAnswer:@escaping (String)->Void,onUnmarked:@escaping ()->Void,onTimeout:@escaping (TryItProblem?)->Void) {
+        starts += 1;answer = onAnswer;unmarked = onUnmarked;timeout = onTimeout
+    }
     func cancel() {cancels += 1}
 }
 
@@ -34,16 +37,26 @@ private final class Harness {
     var problem = TryItProblem.noMarker
     let observer = FakeObserver()
     let login = FakeLogin()
+    /// Screen Recording: what ScreenCaptureKit answers, and what the guide asked of macOS.
+    var listed = false
+    var probes = 0, requests = 0, settingsOpened = 0, preflights = 0
+    var resets:[Bool] = []
+    var resetResult = true
     init(_ seed:[String:Any] = [:]) {
         defaults = UserDefaults(suiteName:suite)!
         for (key,value) in seed {defaults.set(value,forKey:key)}
     }
-    func model(needsMove:Bool = false) -> SetupGuideModel {
+    /// `launch` stands for one run of the app: a different value is a relaunch.
+    func model(needsMove:Bool = false,launch:String = "launch-1") -> SetupGuideModel {
         let general = GeneralSettings(defaults:defaults,login:login,needsMove:{needsMove})
-        let model = SetupGuideModel(defaults:defaults,needsMove:needsMove,general:general)
+        let model = SetupGuideModel(defaults:defaults,needsMove:needsMove,general:general,launch:launch)
         model.voiceReady = {self.voice}
-        model.checkPermission = {self.permission}
-        model.askPermission = {self.permission}
+        model.checkPermission = {self.preflights += 1;return self.permission}
+        model.askPermission = {self.requests += 1;return self.permission}
+        model.probeAccess = {self.probes += 1;return self.listed}
+        model.resetAccess = { done in self.resets.append(self.resetResult);done(self.resetResult)}
+        model.openSettings = {self.settingsOpened += 1}
+        model.checkPause = .milliseconds(30)
         model.output = {self.output}
         model.speak = { text,automatic,output in
             self.spoken.append(text)
@@ -65,7 +78,185 @@ private final class Harness {
     func done() {defaults.removePersistentDomain(forName:suite)}
 }
 
+/// The Permission step: it checks by itself while on screen and moves on once access is on,
+/// "Check again" always shows that it checked, a grant that needs a relaunch says so, and an
+/// older copy's switch gets a one-click reset for this app only.
+@MainActor
+func permissionStepTests() {
+    // Checks by itself every second and moves on a second after access arrives.
+    let auto = Harness()
+    auto.voice = true
+    var model = auto.model()
+    model.begin(); model.next(); model.next()
+    precondition(model.step == .permission && model.access == .notAsked)
+    model.tick()
+    precondition(auto.probes == 0,"no ScreenCaptureKit query before the person asked: it could bring up macOS's request")
+    model.requestPermission()
+    precondition(model.access == .waiting && auto.requests == 1)
+    precondition(auto.defaults.string(forKey:SetupState.screenAskedKey) == "launch-1","the request is remembered across the relaunch")
+    model.tick()
+    precondition(model.step == .permission && model.access == .waiting)
+    auto.permission = true // turned on in System Settings, seen without a relaunch
+    model.tick()
+    precondition(model.step == .permission && model.access == .granted,"a second of \"Screen Recording is on\" first")
+    model.tick()
+    precondition(model.step == .instructions,"then it moves on by itself")
+    // Arriving with access already on (Back): nothing moves by itself.
+    model.back()
+    model.tick(); model.tick(); model.tick()
+    precondition(model.step == .permission,"Back to a granted step stays there")
+    auto.done()
+
+    // Coming back to the app or the window checks at once; the next tick moves on.
+    let focus = Harness()
+    model = focus.model()
+    model.show(.permission)
+    model.requestPermission()
+    let before = focus.preflights
+    model.checkAccess()
+    precondition(focus.preflights == before + 1 && model.access == .waiting)
+    focus.permission = true
+    model.checkAccess()
+    precondition(model.access == .granted && model.step == .permission)
+    model.tick()
+    precondition(model.step == .instructions,"granted while away: moves on")
+    focus.done()
+
+    // ScreenCaptureKit lists the screen while the preflight still says no: macOS has the switch
+    // on and this copy sees it only after a relaunch, so the step offers exactly that.
+    let cached = Harness()
+    model = cached.model()
+    model.show(.permission)
+    model.requestPermission()
+    cached.listed = true
+    model.tick()
+    spin(0.05)
+    precondition(cached.probes >= 1 && model.access == .relaunchNeeded,"needs a relaunch to finish")
+    precondition(model.step == .permission,"never moves on without the access the app can use")
+    cached.listed = false
+    model.tick(); spin(0.05); model.tick(); spin(0.05)
+    precondition(model.access == .waiting,"switched off again: back to waiting")
+    cached.done()
+
+    // Check again: a short "Checking…" and a result line, every time it is clicked.
+    let check = Harness()
+    model = check.model()
+    model.show(.permission)
+    model.requestPermission()
+    model.checkAgain()
+    precondition(model.checking && model.checkResult == nil,"Checking… at once")
+    spin(0.15)
+    precondition(!model.checking && model.checkResult == .stillOff,"then says what it found")
+    model.checkAgain()
+    precondition(model.checking && model.checkResult == nil,"a second click shows it checked again")
+    spin(0.15)
+    precondition(model.checkResult == .stillOff)
+    check.listed = true
+    model.checkAgain(); spin(0.15)
+    precondition(model.checkResult == .onAfterRelaunch && model.access == .relaunchNeeded)
+    check.permission = true
+    model.checkAgain(); spin(0.15)
+    precondition(model.checkResult == .on && model.access == .granted)
+    model.tick()
+    precondition(model.step == .instructions,"found by Check again: moves on too")
+    model.show(.permission)
+    precondition(model.checkResult == nil && !model.checking,"a new visit starts without an old result")
+    check.done()
+
+    // An older copy's switch: asked in an earlier launch and still off after the relaunch.
+    let stale = Harness()
+    model = stale.model()
+    model.show(.permission)
+    model.requestPermission()
+    model = stale.model(launch:"launch-2")
+    model.begin()
+    precondition(model.step == .permission && model.access == .stale && !model.askedPermission)
+    model.tick(); spin(0.05)
+    precondition(stale.probes == 0,"after the relaunch the preflight is fresh: no extra query")
+    let requests = stale.requests
+    model.resetPermission()
+    precondition(stale.resets == [true] && stale.requests == requests + 1 && stale.settingsOpened == 0,
+                 "reset, then ask again; System Settings does not open as well (one thing at a time, Opus F6)")
+    precondition(model.access == .waiting && model.checkResult == .resetDone && model.askedPermission)
+    precondition(stale.defaults.string(forKey:SetupState.screenAskedKey) == "launch-2")
+    stale.done()
+    let failing = Harness()
+    model = failing.model()
+    model.show(.permission)
+    model.requestPermission()
+    model = failing.model(launch:"launch-2")
+    model.begin()
+    failing.resetResult = false
+    model.resetPermission()
+    precondition(model.checkResult == .resetFailed && model.access == .stale && failing.settingsOpened == 0,
+                 "a failed reset says so and asks nothing")
+    failing.done()
+    // The reset names this app only, never every app's switch.
+    precondition(ScreenAccess.resetArguments(bundle:"com.zenalabs.SkydiveVoice") == ["reset","ScreenCapture","com.zenalabs.SkydiveVoice"])
+    for bad in [nil,"","com.zenalabs.SkydiveVoice All","-h","a;b","ScreenCapture com.x"] as [String?] {
+        precondition(ScreenAccess.resetArguments(bundle:bad) == nil,"refused: \(bad ?? "nil")")
+    }
+
+    // The guide window checks when the app or the window comes forward.
+    let windowed = Harness()
+    model = windowed.model()
+    model.show(.permission)
+    model.requestPermission()
+    let window = SetupGuideWindow(model:model,installer:VoiceInstaller(root:FileManager.default.temporaryDirectory.appendingPathComponent("skydive-voice-none")),
+                                  display:Display(),coldStart:{false})
+    window.onScreen = {true}
+    var count = windowed.preflights
+    NotificationCenter.default.post(name:NSApplication.didBecomeActiveNotification,object:nil)
+    spin(0.05)
+    precondition(windowed.preflights == count + 1,"app activation checks")
+    count = windowed.preflights
+    window.windowDidBecomeKey(Notification(name:NSWindow.didBecomeKeyNotification,object:window))
+    precondition(windowed.preflights == count + 1,"window focus checks")
+    window.onScreen = {false}
+    count = windowed.preflights
+    NotificationCenter.default.post(name:NSApplication.didBecomeActiveNotification,object:nil)
+    spin(0.05)
+    precondition(windowed.preflights == count,"a guide that is not on screen does not check")
+    window.hide()
+    windowed.done()
+
+    // Settings' "Screen Recording needed" footer: about once a second only while it is on
+    // screen, and when the app or the window comes forward.
+    var needed = true, visible = false, checks = 0
+    let footer = NSWindow(contentRect:.zero,styleMask:.titled,backing:.buffered,defer:true)
+    let watch = AccessWatch(window:footer,interval:0.1,needed:{needed},onScreen:{visible},check:{checks += 1})
+    precondition(AccessWatch.defaultInterval == 1,"about once a second in the app")
+    watch.update()
+    precondition(!watch.ticking,"no timer while Settings is not on screen")
+    visible = true
+    watch.update()
+    precondition(watch.ticking)
+    spin(0.35)
+    precondition(checks >= 1,"checks by itself")
+    needed = false
+    spin(0.25)
+    precondition(!watch.ticking,"the footer is gone: the timer stops by itself")
+    // A slow timer, so only the app or the window coming forward can check here.
+    var forwardNeeded = true, forwardChecks = 0
+    let forward = AccessWatch(window:footer,interval:60,needed:{forwardNeeded},onScreen:{visible},check:{forwardChecks += 1})
+    forward.update()
+    NotificationCenter.default.post(name:NSApplication.didBecomeActiveNotification,object:nil)
+    spin(0.05)
+    precondition(forwardChecks == 1,"the app came forward")
+    NotificationCenter.default.post(name:NSWindow.didBecomeKeyNotification,object:footer)
+    spin(0.05)
+    precondition(forwardChecks == 2,"the window came forward")
+    forwardNeeded = false
+    forward.update()
+    NotificationCenter.default.post(name:NSApplication.didBecomeActiveNotification,object:nil)
+    spin(0.05)
+    precondition(!forward.ticking && forwardChecks == 2,"no footer: nothing checks")
+    print("PASS Screen Recording step: checks by itself, moves on, Check again shows its result, relaunch and reset offers, Settings footer watch")
+}
+
 func setupFlowTests() throws {
+    MainActor.assumeIsolated {permissionStepTests()}
+    MainActor.assumeIsolated {round2GuideTests()}
     MainActor.assumeIsolated {
         // A fresh install: the step survives the Screen Recording relaunch, nothing
         // arms before Done, and Done completes only with the voice and the permission.
@@ -86,11 +277,11 @@ func setupFlowTests() throws {
         precondition(model.step == .permission && model.askedPermission && !model.permission)
         fresh.permission = true // granted in System Settings; macOS relaunches the app
         precondition(SetupGuideModel.opensAtLaunch(fresh.defaults,needsMove:false) && !fresh.completed)
-        model = fresh.model()
+        precondition(SetupGuideModel.reopensGuide(fresh.defaults,needsMove:false),"reopening the app continues the guide, not Settings")
+        model = fresh.model(launch:"launch-2")
         model.begin()
-        precondition(model.step == .permission && model.permission,"resumes at the permission step")
-        model.next()
-        precondition(model.step == .instructions && !fresh.completed)
+        precondition(model.step == .instructions && model.permission && !fresh.completed,
+                     "the relaunch resumes the guide, at the next step once access is on")
         model.next(); model.next(); model.next()
         precondition(model.step == .done && !fresh.completed && fresh.completions == 0)
         model.history = false
@@ -102,7 +293,9 @@ func setupFlowTests() throws {
         precondition(fresh.login.registers == 1 && fresh.login.status == .enabled && model.general.autoStart
                      && fresh.defaults.object(forKey:GeneralSettings.autoStartKey) == nil)
         precondition(!fresh.defaults.bool(forKey:SetupState.migratedFrom04Key))
+        precondition(fresh.defaults.object(forKey:SetupState.screenAskedKey) == nil,"Done forgets the Screen Recording request")
         precondition(!SetupGuideModel.opensAtLaunch(fresh.defaults,needsMove:false) && SetupGuideModel.startsUpdates(fresh.defaults,needsMove:false))
+        precondition(!SetupGuideModel.reopensGuide(fresh.defaults,needsMove:false),"after setup, reopening shows Settings")
         model.begin(fromMenu:true)
         precondition(model.step == .welcome,"reopening after completion starts the tour")
         fresh.done()
@@ -115,6 +308,8 @@ func setupFlowTests() throws {
         precondition(!skip.completed && skip.defaults.bool(forKey:SetupGuideModel.dismissedKey) && skip.closes == 1)
         precondition(skip.dismissals == 1,"Skip starts updates (Check for Updates works without a relaunch)")
         precondition(!SetupGuideModel.opensAtLaunch(skip.defaults,needsMove:false))
+        precondition(!SetupGuideModel.reopensGuide(skip.defaults,needsMove:false),"skipped: reopening shows Settings")
+        precondition(SetupGuideModel.reopensGuide(skip.defaults,needsMove:true),"the move gate always reopens the guide")
         precondition(SetupGuideModel.startsUpdates(skip.defaults,needsMove:false))
         model = skip.model()
         model.begin(fromMenu:true)
@@ -123,9 +318,10 @@ func setupFlowTests() throws {
         // request's relaunch opens it again at the permission step.
         model.requestPermission()
         precondition(SetupGuideModel.opensAtLaunch(skip.defaults,needsMove:false),"the relaunch reopens the guide")
-        let relaunched = skip.model()
+        let relaunched = skip.model(launch:"launch-2")
         relaunched.begin()
-        precondition(relaunched.step == .permission,"at the permission step")
+        precondition(relaunched.step == .permission && relaunched.access == .stale,
+                     "at the permission step, which says why access is still off after the relaunch")
         model.show(.done)
         model.doneAction(choicesShown:model.requirementsMet)() // nothing installed yet: Finish later
         precondition(!skip.completed && skip.closes == 2 && skip.completions == 0)
@@ -144,10 +340,10 @@ func setupFlowTests() throws {
         model.show(.permission)
         upgrade.voice = true; upgrade.permission = true // granted; macOS relaunches the app
         precondition(SetupGuideModel.opensAtLaunch(upgrade.defaults,needsMove:false) && !upgrade.completed)
-        model = upgrade.model()
+        model = upgrade.model(launch:"launch-2")
         precondition(model.upgrading)
         model.begin()
-        precondition(model.step == .permission && !upgrade.completed,"resumes, never completes by itself")
+        precondition(model.step == .instructions && !upgrade.completed,"resumes past the granted step, never completes by itself")
         model.show(.done)
         model.finish()
         precondition(upgrade.completed && upgrade.defaults.bool(forKey:SetupState.migratedFrom04Key))
@@ -578,6 +774,16 @@ func compatibilityTests() throws {
     precondition(run([(newer,1,true),(newer,0,true),(newer,1,true),(newer,1,true)]) == [false,false,false,false],"hiding resets")
     precondition(run(Array(repeating:(newer,1,true),count:4),dismissed:newer).allSatisfy {!$0},"dismissed for this version")
     precondition(run(Array(repeating:("26.1230.1",1,true),count:3),dismissed:newer).last == true,"a later version warns again")
+    // Opus F9: the overlay passes but its notes never parse on an untested version.
+    func notes(_ checks:[(String?,Bool,Bool)],dismissed:String? = nil) -> [Bool] {
+        var watch = CompatibilityWatch()
+        return checks.map {watch.observeNotes(version:$0.0,regions:$0.1,parsed:$0.2,dismissed:dismissed)}
+    }
+    precondition(notes(Array(repeating:(newer,true,false),count:3)) == [false,false,true],"unparsed notes on a new version warn")
+    precondition(notes(Array(repeating:(tested,true,false),count:6)).allSatisfy {!$0},"never on the tested version")
+    precondition(notes([(newer,true,false),(newer,true,false),(newer,false,true),(newer,true,false),(newer,true,false)]).allSatisfy {!$0},"a parse resets")
+    precondition(notes([(newer,true,false),(newer,false,false),(newer,true,false),(newer,true,false)]).last == true,"nothing on screen keeps the count")
+    precondition(notes(Array(repeating:(newer,true,false),count:4),dismissed:newer).allSatisfy {!$0},"dismissed for this version")
     // Help shows versions as facts; it never raises the notice by itself (SV-19).
     var working = Diagnostics()
     working.skydiveVersion = newer; working.skydiveInstalled = true; working.skydiveRunning = true; working.skydiveVerified = true
@@ -728,4 +934,152 @@ func folderOrder(_ arguments:[String]) throws {
     try manager.createSymbolicLink(at:VoiceFiles.root,withDestinationURL:URL(fileURLWithPath:NSTemporaryDirectory()))
     do {try blocking {try await VoiceTransfer(files:[],root:VoiceFiles.root).run {_ in}};fatalError("followed a symlink")}
     catch VoiceInstallError.files {}
+}
+
+/// Fix round 2 (whole-app review and the owner's field test): the footer's words, the stale
+/// Screen Recording state, Try it's two stages and "I heard it", and the missing marker said
+/// within seconds while the watch goes on. Each failed before its fix.
+@MainActor
+func round2GuideTests() {
+    func heard(_ ticket:Int)->PlaybackEvent {.audible(Utterance(id:ticket,text:"x",uuid:nil,automatic:false))}
+    func ended(_ ticket:Int)->PlaybackEvent {.ended(Utterance(id:ticket,text:"x",uuid:nil,automatic:false),audible:false)}
+
+    // Opus F7: "Finish later" closes the guide, "Skip this step" moves on.
+    precondition(SetupGuideView.finishLater == "Finish later" && SetupGuideView.skipStep == "Skip this step")
+    let source = (try? String(contentsOfFile:"Sources/SetupGuide.swift",encoding:.utf8)) ?? ""
+    precondition(!source.isEmpty && !source.contains("\"Skip setup\"") && !source.contains("\"Skip for now\""),"the old footer words are gone")
+
+    // Opus F6: still off after the relaunch. Never seen on: System Settings leads. Seen on in the
+    // earlier run (ScreenCaptureKit listed the screen): the reset leads.
+    let never = Harness()
+    var model = never.model()
+    model.show(.permission)
+    model.requestPermission()
+    model.tick(); spin(0.05)
+    model = never.model(launch:"launch-2")
+    model.begin()
+    precondition(model.access == .stale && !model.seenEarlier,"never seen on: open System Settings first")
+    never.done()
+    let seen = Harness()
+    model = seen.model()
+    model.show(.permission)
+    model.requestPermission()
+    seen.listed = true
+    model.tick(); spin(0.05)
+    precondition(model.access == .relaunchNeeded && seen.defaults.bool(forKey:SetupGuideModel.screenSeenKey))
+    seen.listed = false
+    model = seen.model(launch:"launch-2")
+    model.begin()
+    precondition(model.access == .stale && model.seenEarlier,"seen on, still off after the relaunch: the reset first")
+    // Neon 3 #5: Check again asks ScreenCaptureKit in the stale state too (the person clicked), so
+    // a switch turned on now is seen and the step offers the relaunch.
+    let probes = seen.probes
+    seen.listed = true
+    model.checkAgain(); spin(0.15)
+    precondition(seen.probes == probes + 1 && model.checkResult == .onAfterRelaunch && model.access == .relaunchNeeded,
+                 "Check again sees a switch turned on after the relaunch")
+    seen.listed = false
+    model.checkAgain(); spin(0.15)
+    precondition(model.access == .stale && model.checkResult == .stillOff)
+    // The reset forgets that the switch was seen, and asks macOS again: one thing, no System Settings.
+    model.resetPermission()
+    precondition(!model.seenEarlier && !seen.defaults.bool(forKey:SetupGuideModel.screenSeenKey) && seen.settingsOpened == 0)
+    seen.done()
+
+    // Astra 7, Opus F5: "Answer seen" is not "Voice confirmed".
+    let trial = Harness()
+    trial.voice = true; trial.permission = true
+    trial.output = OutputInfo(uid:"SPK",name:"MacBook Pro Speakers",kind:.speaker)
+    model = trial.model()
+    model.show(.tryIt)
+    model.startWatching()
+    trial.observer.answer?("Four.")
+    precondition(model.tryIt == .heard("Four.",spoken:false) && model.unconfirmedPlay == nil,"seen, not confirmed, nothing played yet")
+    model.playHeard(on:"SPK")
+    precondition(model.pendingPlay != nil && model.playedOn?.uid == "SPK")
+    // The answer's playback ends without confirmed audio (cut off, or audio the app could not
+    // confirm): not confirmed, nothing approved, and "I heard it" is offered for this play.
+    model.playback(ended(trial.tickets))
+    precondition(model.tryIt == .heard("Four.",spoken:false) && !model.general.isApproved("SPK") && model.unconfirmedPlay != nil)
+    // "I heard it" confirms the voice and approves the output the person named, if still current.
+    model.heardIt()
+    precondition(model.tryIt == .heard("Four.",spoken:true) && model.general.isApproved("SPK") && model.unconfirmedPlay == nil)
+    model.heardIt()
+    precondition(model.tryIt == .heard("Four.",spoken:true),"nothing to confirm twice")
+    // The output changed in between: "I heard it" confirms the voice but approves nothing.
+    trial.output = OutputInfo(uid:"USB",name:"Speakerphone",kind:.unknown)
+    model.startWatching()
+    trial.observer.answer?("Five.")
+    model.playHeard(on:"USB")
+    model.playback(ended(trial.tickets))
+    trial.output = OutputInfo(uid:"OTHER",name:"Other",kind:.unknown)
+    model.heardIt()
+    precondition(model.tryIt == .heard("Five.",spoken:true) && !model.general.isApproved("USB") && !model.general.isApproved("OTHER"))
+    // Confirmed audio needs no click; "I heard it" is never offered then.
+    trial.output = OutputInfo(uid:"SPK",name:"MacBook Pro Speakers",kind:.speaker)
+    model.startWatching()
+    trial.observer.answer?("Six.")
+    precondition(model.pendingPlay != nil,"an approved output plays at once")
+    model.playback(heard(trial.tickets))
+    precondition(model.tryIt == .heard("Six.",spoken:true) && model.unconfirmedPlay == nil)
+    // Without an ended play there is nothing to confirm by hand.
+    model.startWatching()
+    trial.autoPlay = false
+    trial.observer.answer?("Seven.")
+    model.heardIt()
+    precondition(model.tryIt == .heard("Seven.",spoken:false),"no I heard it before anything played")
+    trial.autoPlay = true
+
+    // Opus F5 and the owner's field test: an answer without the marker is said within seconds,
+    // and the watch goes on, so a marked answer that still comes is found.
+    model.startWatching()
+    trial.observer.unmarked?()
+    precondition(model.tryIt == .unmarked && model.listening)
+    trial.observer.answer?("Eight.")
+    precondition(model.tryIt == .heard("Eight.",spoken:false) || model.tryIt == .heard("Eight.",spoken:true),"a marked answer after the unmarked one is found")
+    model.startWatching()
+    trial.observer.unmarked?()
+    trial.observer.timeout?(nil)
+    precondition(model.tryIt == .problem(.noMarker),"the minute ends: the missing marker stays the reason")
+    model.startWatching()
+    trial.observer.unmarked?()
+    trial.observer.timeout?(.permission)
+    precondition(model.tryIt == .problem(.permission),"Screen Recording lost wins")
+    model.startWatching()
+    trial.observer.unmarked?()
+    let cancels = trial.observer.cancels
+    model.stopWatching()
+    precondition(model.tryIt == .idle && trial.observer.cancels == cancels + 1,"Stop ends the watch")
+    model.startWatching()
+    trial.observer.unmarked?()
+    model.show(.done)
+    precondition(model.tryIt == .idle && !model.listening,"leaving the step ends it")
+    trial.observer.unmarked?()
+    precondition(model.tryIt == .idle,"a late report after the watch ended changes nothing")
+    precondition(SetupGuideView.noMarkerHint.contains("A ChatGPT update may have reset") && SetupGuideView.noMarkerHint.contains("Custom instructions"))
+    trial.done()
+
+    // The observer reports an unmarked answer once it stayed on screen, steady, for 3 seconds;
+    // never for a streamed or animated overlay (no steady read), a marker still arriving
+    // (occupied) or a marked answer.
+    func frame(regions:Int = 1,replies:Set<String> = [],occupied:Bool = false,unchanged:Bool = false)->Frame {
+        var f = Frame(ids:[1],regionCount:regions)
+        f.replies = replies; f.occupied = occupied; f.unchanged = unchanged
+        return f
+    }
+    var watch = SetupObserver.UnmarkedWatch()
+    precondition(!watch.read(frame(),at:0) && !watch.read(frame(unchanged:true),at:0.5) && !watch.read(frame(unchanged:true),at:2.9))
+    precondition(watch.read(frame(unchanged:true),at:3.0),"steady for 3 s: reported")
+    precondition(!watch.read(frame(unchanged:true),at:4),"once")
+    var streaming = SetupObserver.UnmarkedWatch()
+    for t in stride(from:0.0,through:10,by:0.2) {precondition(!streaming.read(frame(),at:t),"changing text is never reported")}
+    var arriving = SetupObserver.UnmarkedWatch()
+    _ = arriving.read(frame(),at:0); _ = arriving.read(frame(unchanged:true),at:1)
+    _ = arriving.read(frame(occupied:true),at:2)
+    precondition(!arriving.read(frame(unchanged:true),at:3.5),"a marker on its way starts over")
+    var gone = SetupObserver.UnmarkedWatch()
+    _ = gone.read(frame(),at:0); _ = gone.read(frame(unchanged:true),at:1)
+    gone.gone()
+    precondition(!gone.read(frame(unchanged:true),at:3.5),"the overlay went away: starts over")
+    print("PASS fix round 2 guide: Finish later and Skip this step, stale Screen Recording leads with Settings or the reset, Check again probes after the relaunch, the reset does one thing, Answer seen vs Voice confirmed with I heard it, the missing marker within seconds while still listening")
 }

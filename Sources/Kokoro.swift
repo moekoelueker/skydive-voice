@@ -105,12 +105,16 @@ final class Kokoro {
         self.team = team
     }
 
+    static let synthesisTimeout = 25.0
     /// Checks the samples of an audio reply before they reach the player.
     static func samples(_ reply: WorkerMessage) throws -> [Float] {
         guard let values = reply.samples(), values.count <= 1_440_000,
               values.allSatisfy({ $0.isFinite && abs($0) <= 4 }),
               values.contains(where: { abs($0) > 0.001 }) else { throw VoiceIssue.malformed }
-        return values
+        // Kokoro may overshoot full scale (up to +12 dB here): scale such a chunk down to it
+        // instead of clipping harshly in the listener's ears (Neon audio 11).
+        let peak = values.reduce(Float(0)) { max($0, abs($1)) }
+        return peak > 1 ? values.map { $0 / peak } : values
     }
 
     private let lock = NSLock()
@@ -185,7 +189,8 @@ final class Kokoro {
     #endif
     func synthesize(_ text:String) throws -> [Float] {
         guard loaded, (1...180).contains(text.count) else {throw VoiceIssue.failed}
-        let reply = try exchange(.synthesize(id:UUID(),text:text),timeout:10)
+        // A 180-character piece full of unusual words can take over 10 s on a busy older Mac.
+        let reply = try exchange(.synthesize(id:UUID(),text:text),timeout:Self.synthesisTimeout)
         guard reply.type == .audio else {throw VoiceIssue.failed}
         return try Self.samples(reply)
     }

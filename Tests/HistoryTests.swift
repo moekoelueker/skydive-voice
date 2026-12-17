@@ -74,6 +74,15 @@ func storeTests() throws {
     precondition(reopened.search("rain weekend").count == 1 && reopened.search("zebra").isEmpty)
     reopened.record(UUID(),"Café au lait is coffee with milk.",at:day.addingTimeInterval(68*60),skydive:sky)
     precondition(reopened.search("cafe").count == 1)
+    // Neon shell 1: a long answer is kept whole (it was cut at 500 characters); a question keeps 500.
+    let long = UUID()
+    let longText = String(repeating:"A long answer keeps every word it had. ",count:40)
+    precondition(longText.count > 1_500)
+    reopened.record(long,longText,at:day.addingTimeInterval(68*60+5),skydive:sky)
+    reopened.setNote(long,String(repeating:"q",count:900))
+    let kept = reopened.sessions().flatMap(\.answers).first {$0.uuid == long}
+    precondition(kept?.text == longText.trimmingCharacters(in:.whitespaces) && kept?.note?.count == 500,"answers whole, questions 500")
+    _ = reopened.delete(long)
 
     // Rename keeps the user title separate; clearing it returns to automatic.
     let sessionID = reopened.sessions().first {$0.answers.contains {$0.uuid == first}}!.id

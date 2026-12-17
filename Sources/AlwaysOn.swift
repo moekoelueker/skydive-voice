@@ -278,8 +278,8 @@ struct AutoStartPolicy:Equatable {
 
 // Event driven: KVO on NSWorkspace.runningApplications (Apple's documented
 // alternative to polling, and it includes accessory apps that skip launch
-// notifications). A process counts only after Identity.sky() (bundle id and
-// path allowlist) and Identity.matches() (code signature) both pass.
+// notifications). A process counts only after Identity.sky() (bundle id, at a known path
+// or signed as Skydive) and Identity.matches() (code signature) both pass.
 @MainActor
 final class SkydiveWatcher {
     private var observation:NSKeyValueObservation?
@@ -331,9 +331,11 @@ final class SkydiveWatcher {
 // Metadata only: WindowServer's window list, filtered to Skydive's pid and the
 // overlay layer. No ScreenCaptureKit, no pixels, no recording indicator.
 enum OverlayProbe {
-    static func visible(_ pid:pid_t)->Bool {
-        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] else {return false}
-        return info.contains {$0[kCGWindowOwnerPID as String] as? Int32 == pid && $0[kCGWindowLayer as String] as? Int == 102}
+    /// Nil when the window list cannot be read. The update gate and the standby probe both
+    /// count that as on screen (U10, Opus N1).
+    static func visibility(_ pid:pid_t)->Bool? {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] else {return nil}
+        return info.contains {Identity.overlayWindow($0,pid:pid)}
     }
     // The display that shows a given overlay window, for placing the pill.
     @MainActor static func screen(for windows:Set<UInt32>)->NSScreen? {
@@ -451,55 +453,151 @@ struct AllowedMicApp:Identifiable,Equatable {
     var id:String {bundle}
 }
 
+// MARK: - Call apps
+
+/// The apps whose microphone use means a call or a meeting: the one place this list lives.
+/// "Pause during calls" pauses automatic speech only while one of them captures the microphone.
+/// Nothing else ever pauses it: Apple's speech services (Skydive's own voice input runs through
+/// com.apple.corespeechd, not Skydive's process), Siri and Dictation, Skydive and its helpers,
+/// recorders and streaming tools (OBS, screen recorders), dictation apps, and any process this
+/// list does not name. A browser that uses the microphone counts as a call: that is how Google
+/// Meet and other web calls run. An app matches by its bundle identifier or a helper's
+/// ("<identifier>.<helper>"), compared without case.
+enum CallApps {
+    struct App:Equatable {
+        let name:String
+        /// The first identifier is the app's own: its icon and its Always allow entry.
+        let ids:[String]
+        var id:String {ids[0]}
+    }
+    static let all:[App] = [
+        // Calls and meetings.
+        App(name:"FaceTime",ids:["com.apple.FaceTime"]),
+        App(name:"Phone",ids:["com.apple.mobilephone"]),
+        // Apple's call services, which carry the audio of FaceTime and Phone (Continuity) calls.
+        App(name:"FaceTime or Phone",ids:["com.apple.avconferenced","com.apple.TelephonyUtilities",
+                                           "com.apple.telephonyutilities.callservicesd"]),
+        App(name:"Zoom",ids:["us.zoom.xos"]),
+        App(name:"Microsoft Teams",ids:["com.microsoft.teams2","com.microsoft.teams"]),
+        App(name:"Webex",ids:["Cisco-Systems.Spark","com.webex.meetingmanager","com.cisco.webexmeetingsapp"]),
+        App(name:"Slack",ids:["com.tinyspeck.slackmacgap"]),
+        App(name:"Discord",ids:["com.hnc.Discord","com.hnc.DiscordPTB","com.hnc.DiscordCanary"]),
+        App(name:"Skype",ids:["com.skype.skype"]),
+        App(name:"WhatsApp",ids:["net.whatsapp.WhatsApp","desktop.WhatsApp"]),
+        App(name:"Telegram",ids:["ru.keepcoder.Telegram","org.telegram.desktop","com.tdesktop.Telegram"]),
+        App(name:"Signal",ids:["org.whispersystems.signal-desktop"]),
+        App(name:"Messenger",ids:["com.facebook.archon"]),
+        App(name:"Tuple",ids:["app.tuple.app"]),
+        App(name:"Around",ids:["co.teamport.around"]),
+        // Browsers: Google Meet and other calls in a web page. Safari's audio runs in WebKit's
+        // GPU process.
+        App(name:"Safari",ids:["com.apple.Safari","com.apple.SafariTechnologyPreview","com.apple.WebKit.GPU"]),
+        App(name:"Google Chrome",ids:["com.google.Chrome"]),
+        App(name:"Microsoft Edge",ids:["com.microsoft.edgemac"]),
+        App(name:"Firefox",ids:["org.mozilla.firefox","org.mozilla.firefoxdeveloperedition","org.mozilla.nightly"]),
+        App(name:"Arc",ids:["company.thebrowser.Browser"]),
+        App(name:"Dia",ids:["company.thebrowser.dia"]),
+        App(name:"Brave",ids:["com.brave.Browser"]),
+        App(name:"Opera",ids:["com.operasoftware.Opera"]),
+        App(name:"Vivaldi",ids:["com.vivaldi.Vivaldi"]),
+        App(name:"Chromium",ids:["org.chromium.Chromium"]),
+        App(name:"DuckDuckGo",ids:["com.duckduckgo.macos.browser"]),
+        App(name:"Orion",ids:["com.kagi.kagimacOS"]),
+        App(name:"Zen",ids:["app.zen-browser.zen"]),
+    ]
+    /// The call app `bundle` belongs to, or nil (no bundle identifier never matches).
+    static func app(for bundle:String)->App? {
+        guard !bundle.isEmpty else {return nil}
+        let id = bundle.lowercased()
+        return all.first { app in
+            app.ids.contains { known in
+                let known = known.lowercased()
+                return id == known || id.hasPrefix(known + ".")
+            }
+        }
+    }
+}
+
 // MARK: - Microphone guard
 
 enum MicGuard {
     struct Blocker:Equatable {
         let name:String
-        let bundle:String   // empty when unknown: only a session allow is offered
+        /// The call app's own identifier; empty when the app is unknown (only the allow for
+        /// this call is offered then).
+        let bundle:String
+        /// The process using the microphone. "Allow anyway for this session" exempts exactly this
+        /// process (Astra 4).
+        let process:SkydiveProcess
     }
-    // Another app capturing the mic (a call or a recording) blocks automatic
-    // speech, unless the person always allows that app. A capturing entry that could
-    // be read always counts, even when other parts of the snapshot could not (a meeting
-    // app on a USB microphone is not hidden by one unreadable process). "Nobody else is
-    // capturing" is trusted only from a complete snapshot; otherwise any running input
-    // device counts, because it cannot be attributed to Skydive or an allowed app.
-    static func blocker(snapshot:InputActivity.Snapshot?,inputRunning:()->Bool,excluding pids:Set<pid_t>,
-                        allowed:Set<String> = [],trusted:(InputActivity.Entry)->Bool = {_ in false},
-                        name:(InputActivity.Entry)->String)->Blocker? {
-        if let snapshot, let found = InputActivity.other(snapshot.entries,excluding:pids,allowed:allowed,trusted:trusted) {
-            return Blocker(name:name(found),bundle:found.bundle)
+    /// The guard's read: no call app captures, one does, or no capture can be attributed to any
+    /// process right now (Core Audio's process objects unreadable).
+    enum Verdict:Equatable {
+        case clear
+        case call(Blocker)
+        case unknown
+    }
+    /// The call guard's decision (lead decision, fix round 2): automatic speech pauses only while
+    /// a known call app (CallApps) captures the microphone, unless the person always allows that
+    /// app (`allowed`) or allowed this very process for now (`exempt`). A capturing entry that
+    /// could be read always counts, even when other parts of the snapshot could not. "No call" is
+    /// trusted from a complete snapshot, or else from a fresh one-time read of every process
+    /// (`readNow`), which is tried before an incomplete snapshot's entries (they may be stale, round 3
+    /// verification, Astra). When not even that can be read the answer is `.unknown`, never a pause: a
+    /// running input device and an open browser are OBS, dictation or Skydive's own voice input
+    /// far more often than a call (round 2 verification, Astra, Neon A2).
+    static func verdict(snapshot:InputActivity.Snapshot?,readNow:()->[InputActivity.Entry]?,
+                        identity:(pid_t)->SkydiveProcess,exempt:Set<SkydiveProcess> = [],
+                        allowed:(InputActivity.Entry,CallApps.App)->Bool = {_,_ in false})->Verdict {
+        func call(_ entries:[InputActivity.Entry])->Blocker? {
+            for entry in entries where entry.capturing && entry.pid != getpid() {
+                guard let app = CallApps.app(for:entry.bundle), !allowed(entry,app) else {continue}
+                let process = identity(entry.pid)
+                if exempt.contains(process) {continue}
+                return Blocker(name:app.name,bundle:app.id,process:process)
+            }
+            return nil
         }
-        if snapshot?.complete == true {return nil}
-        return inputRunning() ? Blocker(name:"Another app",bundle:"") : nil
+        if let snapshot, snapshot.complete {return call(snapshot.entries).map {.call($0)} ?? .clear}
+        // Incomplete or missing: a fresh read of every process is current, so it decides. An entry
+        // in the snapshot may be stale (its listener failed, or its state could not be read since).
+        if let fresh = readNow() {return call(fresh).map {.call($0)} ?? .clear}
+        // Nothing fresh: an entry that was read still names a call; otherwise nothing is known.
+        if let snapshot, let found = call(snapshot.entries) {return .call(found)}
+        return .unknown
     }
-    // Skydive itself, verified by code signature for the running process: OpenAI's team
-    // AND Skydive's own identifier. Only the process Skydive listens with is exempt (Opus
-    // round 3): the installed Skydive (com.openai.sky.dive) carries the audio-input
-    // entitlement and a microphone usage description; its sandboxed helper
-    // (com.openai.sky.dive.agent) has no audio-input entitlement, so it cannot capture; and
-    // the ChatGPT app (com.openai.chat, or com.openai.codex for the build that installs
-    // Skydive) captures only for its own voice conversations, which pause speech like any
-    // other app. Neither a bundle identifier alone nor any other OpenAI-signed program is
-    // exempt.
-    static let openAIIdentifiers = ["com.openai.sky.dive"]
-    static let openAIRequirement = "anchor apple generic and certificate leaf[subject.OU] = \"2DC432GLL2\" and ("
-        + openAIIdentifiers.map {"identifier \"\($0)\""}.joined(separator:" or ") + ")"
-    static func openAI(_ pid:pid_t)->Bool {
-        var requirement:SecRequirement?
-        guard pid > 0, SecRequirementCreateWithString(openAIRequirement as CFString,[],&requirement) == errSecSuccess,
-              let requirement else {return false}
+    /// The pause `verdict` names, if any.
+    static func blocker(snapshot:InputActivity.Snapshot?,readNow:()->[InputActivity.Entry]?,
+                        identity:(pid_t)->SkydiveProcess,exempt:Set<SkydiveProcess> = [],
+                        allowed:(InputActivity.Entry,CallApps.App)->Bool = {_,_ in false})->Blocker? {
+        if case let .call(found) = verdict(snapshot:snapshot,readNow:readNow,identity:identity,exempt:exempt,allowed:allowed) {return found}
+        return nil
+    }
+    /// The signing team of a running process, for "Always allow": its team identifier, "apple" for
+    /// Apple's own code, nil when it cannot be read or the code has no team.
+    static func team(_ pid:pid_t)->String? {
+        guard pid > 0 else {return nil}
         var guest:SecCode?
         let attributes = [kSecGuestAttributePid as String:NSNumber(value:pid)] as CFDictionary
-        guard SecCodeCopyGuestWithAttributes(nil,attributes,[],&guest) == errSecSuccess, let guest else {return false}
-        return SecCodeCheckValidity(guest,[],requirement) == errSecSuccess
+        guard SecCodeCopyGuestWithAttributes(nil,attributes,[],&guest) == errSecSuccess, let guest else {return nil}
+        var apple:SecRequirement?
+        if SecRequirementCreateWithString("anchor apple" as CFString,[],&apple) == errSecSuccess, let apple,
+           SecCodeCheckValidity(guest,[],apple) == errSecSuccess {return "apple"}
+        var code:SecStaticCode?
+        guard SecCodeCopyStaticCode(guest,[],&code) == errSecSuccess, let code else {return nil}
+        var info:CFDictionary?
+        guard SecCodeCopySigningInformation(code,SecCSFlags(rawValue:kSecCSSigningInformation),&info) == errSecSuccess,
+              let values = info as? [String:Any] else {return nil}
+        return values[kSecCodeInfoTeamIdentifier as String] as? String
     }
-    /// The device reads the conservative fallback makes. Nil means it could not be read.
+    /// The device reads the install gate's fallback makes (inUseNow, U52). Nil means it could not be read.
     struct DeviceReader {
         var devices:()->[AudioDeviceID]?
         /// The number of input streams (zero for an output-only device).
         var inputStreams:(AudioDeviceID)->Int?
         var running:(AudioDeviceID)->Bool?
+        /// Whether any of the device's input streams is doing IO. Nil when it cannot be read.
+        var inputActive:(AudioDeviceID)->Bool? = {_ in nil}
         static let coreAudio = DeviceReader(
             devices: {
                 let system = AudioObjectID(kAudioObjectSystemObject)
@@ -525,15 +623,34 @@ enum MicGuard {
                 var address = AudioObjectPropertyAddress(mSelector:kAudioDevicePropertyDeviceIsRunningSomewhere,mScope:kAudioObjectPropertyScopeGlobal,
                                                          mElement:kAudioObjectPropertyElementMain)
                 return AudioObjectGetPropertyData(device,&address,0,nil,&size,&running) == noErr ? running != 0 : nil
+            },
+            inputActive: { device in
+                var address = AudioObjectPropertyAddress(mSelector:kAudioDevicePropertyStreams,mScope:kAudioObjectPropertyScopeInput,
+                                                         mElement:kAudioObjectPropertyElementMain)
+                var size:UInt32 = 0
+                guard AudioObjectGetPropertyDataSize(device,&address,0,nil,&size) == noErr else {return nil}
+                var streams = [AudioStreamID](repeating:0,count:Int(size)/MemoryLayout<AudioStreamID>.size)
+                guard !streams.isEmpty, AudioObjectGetPropertyData(device,&address,0,nil,&size,&streams) == noErr else {return nil}
+                var active = AudioObjectPropertyAddress(mSelector:kAudioStreamPropertyIsActive,mScope:kAudioObjectPropertyScopeGlobal,
+                                                        mElement:kAudioObjectPropertyElementMain)
+                for stream in streams.prefix(Int(size)/MemoryLayout<AudioStreamID>.size) {
+                    var value:UInt32 = 0
+                    var length = UInt32(MemoryLayout<UInt32>.size)
+                    guard AudioObjectGetPropertyData(stream,&active,0,nil,&length,&value) == noErr else {return nil}
+                    if value != 0 {return true}
+                }
+                return false
             })
     }
-    // The conservative fallback: is any input-capable device running for anyone? Every
+    // The install gate's fallback (inUseNow, U52; never the call guard): is any input-capable device running for anyone? Every
     // device counts, not only the default input (a call can use another microphone). A
     // device list that cannot be read counts as running. A device whose input streams or
     // running state cannot be read counts as running too, unless it verifiably went away
     // (a second read of the list no longer has it) (INS-03). No input devices at all is
-    // not running.
-    static func anyInputRunning(_ reader:DeviceReader = .coreAudio)->Bool {
+    // not running. `own` is the device Skydive Voice itself plays on: a headset or dock that
+    // has both a microphone and the output reports running for the output alone (Neon core 9),
+    // so it counts only while one of its input streams is active.
+    static func anyInputRunning(_ reader:DeviceReader = .coreAudio,own:AudioDeviceID = 0)->Bool {
         guard let devices = reader.devices() else {return true}
         for device in devices where device != 0 {
             guard let streams = reader.inputStreams(device) else {
@@ -545,12 +662,21 @@ enum MicGuard {
                 if let again = reader.devices(), !again.contains(device) {continue}
                 return true
             }
-            if running {return true}
+            guard running else {continue}
+            if device == own && own != 0 && reader.inputActive(device) == false {continue}
+            return true
         }
         return false
     }
-    static func appName(_ entry:InputActivity.Entry)->String {
-        NSRunningApplication(processIdentifier:entry.pid)?.localizedName ?? (entry.bundle.isEmpty ? "Another app" : entry.bundle)
+    /// For installing updates (U52): is any process other than Skydive Voice itself capturing
+    /// microphone input right now? One fresh read of Core Audio's process objects, independent of
+    /// monitoring, the call guard's switch, its allowed apps and session allowances (Skydive
+    /// listening counts too). If the process list or any process cannot be read, any running
+    /// input device counts (anyInputRunning), and a device list that cannot be read counts as
+    /// in use.
+    static func inUseNow(api:InputActivity.ProcessAPI = .coreAudio,devices:DeviceReader = .coreAudio,own:pid_t = getpid())->Bool {
+        guard let capturing = api.capturingPids() else {return anyInputRunning(devices)}
+        return capturing.contains {$0 != own}
     }
 }
 
@@ -626,6 +752,38 @@ final class GeneralSettings:ObservableObject {
     @Published var saveHistory:Bool {
         didSet {historyRevision += 1;defaults.set(saveHistory,forKey:SetupState.historyEnabledKey);historyChanged()}
     }
+    /// Sparkle's two switches (SUEnableAutomaticChecks, SUAutomaticallyUpdate), read and written
+    /// through `updates`: Settings > General > Updates and the Setup Guide's fourth toggle.
+    let updates:UpdatePreferences
+    var updatesChanged:()->Void = {}
+    @Published var checkDaily:Bool {
+        didSet {
+            guard checkDaily != updates.checksDaily else {return}
+            updatesRevision += 1
+            updates.checksDaily = checkDaily
+            updatesChanged()
+        }
+    }
+    /// The stored choice; it takes effect only while daily checks are on.
+    @Published var installUpdates:Bool {
+        didSet {
+            guard installUpdates != updates.installsAutomatically else {return}
+            updatesRevision += 1
+            updates.installsAutomatically = installUpdates
+            updatesChanged()
+        }
+    }
+    /// Bumped by every change to the update switches, here or in Sparkle's own window (INS-05).
+    private(set) var updatesRevision = 0
+    /// Sparkle changed a switch (its window's checkbox): show it, and count it as a change.
+    func reloadUpdates() {
+        let checks = updates.checksDaily, install = updates.installsAutomatically
+        guard checks != checkDaily || install != installUpdates else {return}
+        updatesRevision += 1
+        if checks != checkDaily {checkDaily = checks}
+        if install != installUpdates {installUpdates = install}
+        updatesChanged()
+    }
     /// Bumped by every change to these three choices, from any window or from macOS (Open at
     /// login turned off in System Settings). The Setup Guide's Done screen keeps a switch the
     /// person flipped only while nothing changed that choice since (INS-05).
@@ -641,10 +799,14 @@ final class GeneralSettings:ObservableObject {
     @Published private(set) var setupComplete = false
 
     init(defaults:UserDefaults = .standard,login:LoginItemService = MainAppLoginItem(),
-         needsMove:@escaping ()->Bool = {AppLocation.needsMove()}) {
+         needsMove:@escaping ()->Bool = {AppLocation.needsMove()},updates:UpdatePreferences? = nil) {
         self.defaults = defaults
         self.login = login
         self.needsMove = needsMove
+        let switches = updates ?? UpdatePreferences(defaults:defaults)
+        self.updates = switches
+        checkDaily = switches.checksDaily
+        installUpdates = switches.installsAutomatically
         autoStart = defaults.object(forKey:Self.autoStartKey) as? Bool ?? true
         pauseForMic = defaults.object(forKey:"autoStart.pauseForMic") as? Bool ?? true
         saveHistory = defaults.object(forKey:SetupState.historyEnabledKey) as? Bool ?? true
@@ -668,16 +830,37 @@ final class GeneralSettings:ObservableObject {
         if setupDone != setupComplete {setupComplete = setupDone}
         loadApproved()
         loadMicAllowed()
+        // Sparkle may change the update switches itself (Neon core 9).
+        reloadUpdates()
     }
 
-    // Apps that may use the mic without pausing automatic speech.
+    // Call apps that may use the mic without pausing automatic speech ("Always allow"). Each is
+    // stored by its bundle identifier and, since 1.0.1, the signing team it had when allowed
+    // (autoStart.micAllowedTeams). An entry saved before 1.0.1 has no team and keeps matching by
+    // bundle identifier alone.
+    static let micAllowedTeamsKey = "autoStart.micAllowedTeams"
     var micAllowedBundles:Set<String> {Set(defaults.stringArray(forKey:"autoStart.micAllowedApps") ?? [])}
-    func allowMicApp(_ bundle:String,name:String) {
+    /// Whether the person always allows `bundle` (a capturing process of `app`): its own identifier
+    /// or the app's is on the list, and the team stored with it matches `team()`, read only when
+    /// one was stored.
+    func micAllows(bundle:String,app:CallApps.App? = nil,team:()->String?)->Bool {
+        let list = micAllowedBundles
+        let teams = defaults.dictionary(forKey:Self.micAllowedTeamsKey) as? [String:String] ?? [:]
+        for key in [bundle,app?.id].compactMap({$0}) where !key.isEmpty && list.contains(key) {
+            guard let stored = teams[key] else {return true}
+            if team() == stored {return true}
+        }
+        return false
+    }
+    func allowMicApp(_ bundle:String,name:String,team:String? = nil) {
         guard !bundle.isEmpty else {return}
         defaults.set(micAllowedBundles.union([bundle]).sorted(),forKey:"autoStart.micAllowedApps")
         var names = defaults.dictionary(forKey:"autoStart.micAllowedNames") as? [String:String] ?? [:]
         names[bundle] = name
         defaults.set(names,forKey:"autoStart.micAllowedNames")
+        var teams = defaults.dictionary(forKey:Self.micAllowedTeamsKey) as? [String:String] ?? [:]
+        teams[bundle] = team
+        if teams.isEmpty {defaults.removeObject(forKey:Self.micAllowedTeamsKey)} else {defaults.set(teams,forKey:Self.micAllowedTeamsKey)}
         loadMicAllowed()
         micSettingsChanged()
     }
@@ -686,6 +869,10 @@ final class GeneralSettings:ObservableObject {
         var names = defaults.dictionary(forKey:"autoStart.micAllowedNames") as? [String:String] ?? [:]
         names[bundle] = nil
         defaults.set(names,forKey:"autoStart.micAllowedNames")
+        var teams = defaults.dictionary(forKey:Self.micAllowedTeamsKey) as? [String:String] ?? [:]
+        if teams.removeValue(forKey:bundle) != nil {
+            if teams.isEmpty {defaults.removeObject(forKey:Self.micAllowedTeamsKey)} else {defaults.set(teams,forKey:Self.micAllowedTeamsKey)}
+        }
         loadMicAllowed()
         micSettingsChanged()
     }
@@ -745,10 +932,18 @@ final class GeneralSettings:ObservableObject {
     func refreshLogin() {
         let state = needsMove() ? .unavailable : LoginState(login.status)
         if openAtLogin != state {openAtLogin = state;loginRevision += 1}
-        if state != .needsApproval && !loginProblem.isEmpty {loginProblem = ""}
+        // A failed switch stays explained until macOS shows what was asked for (Neon core 3: it
+        // was cleared right away, so the user never saw it).
+        if let wanted = loginWanted, wanted ? (state == .on || state == .needsApproval) : state == .off {
+            loginWanted = nil
+            loginProblem = ""
+        }
     }
+    /// What the last failed Open at login switch asked for (true: on), while its problem shows.
+    private var loginWanted:Bool?
     func setOpenAtLogin(_ on:Bool) {
         loginProblem = ""
+        loginWanted = nil
         // R1: the first registration waits for setup. Turning it off is always allowed.
         guard !needsMove(), !on || setupDone else {refreshLogin();return}
         defaults.set(true,forKey:Self.loginOfferedKey)
@@ -756,7 +951,9 @@ final class GeneralSettings:ObservableObject {
         do {
             if on {try login.register()} else {try login.unregister()}
         } catch {
-            if on {loginProblem = "Could not turn this on. Try again from System Settings."}
+            loginWanted = on
+            loginProblem = on ? "Could not turn this on. Try again from System Settings."
+                : "Could not turn this off. Try again from System Settings."
         }
         refreshLogin()
     }
@@ -787,11 +984,18 @@ final class GeneralSettings:ObservableObject {
     /// registers only the very first time (registerOnFirstLaunch), never after it was
     /// offered or turned off elsewhere. Then history and automatic start, then
     /// setupCompleted, which arms through the always-on controller.
-    func applySetupChoices(history:Bool?,autoStart starting:Bool?,openAtLogin on:Bool?) {
+    /// `installUpdates` is the guide's fourth toggle (U28), applied only if flipped; turning it
+    /// on also turns daily checks on, since automatic install needs them. It runs before the
+    /// updater starts (didComplete), so it is written through SPUUpdaterSettings.
+    func applySetupChoices(history:Bool?,autoStart starting:Bool?,openAtLogin on:Bool?,installUpdates install:Bool? = nil) {
         refreshLogin()
         if let on {applySetupChoice(openAtLogin:on)} else {registerOnFirstLaunch()}
         if let history, history != saveHistory {saveHistory = history}
         if let starting, starting != autoStart {autoStart = starting}
+        if let install {
+            if install && !checkDaily {checkDaily = true}
+            if install != installUpdates {installUpdates = install}
+        }
         setupCompleted()
     }
     /// Remove Skydive Voice data: unregister and forget the offer, so setting up
@@ -803,6 +1007,7 @@ final class GeneralSettings:ObservableObject {
         try? login.unregister()
         defaults.removeObject(forKey:Self.loginOfferedKey)
         loginProblem = ""
+        loginWanted = nil
         refreshLogin()
         let state = LoginState(login.status)
         return state != .on && state != .needsApproval
@@ -830,8 +1035,17 @@ final class AlwaysOn {
         // History Replay: the normal manual playback path for this record.
         // Needs no Skydive and no monitoring.
         var replay:(_ text:String,_ uuid:UUID)->Void = {_,_ in}
+        /// Shows a skipped-answer note on the pill (nil hides it).
+        var note:(PillNote?)->Void = {_ in}
+        /// Plays the Recent answer with this time, as a click would (manual playback).
+        var playRecent:(Double)->Void = {_ in}
+        /// History deleted answers (Astra 2): drop these Recent answers (their times; nil: all)
+        /// from the replay list and any open menu, and stop playback when `stop`.
+        var forgotten:(_ times:Set<Double>?,_ stop:Bool)->Void = {_,_ in}
     }
     var host = Host()
+    /// Skipped answers, for the pill, Help, Copy diagnostics and History (LastNote).
+    var skips = NoteLog.shared
     private(set) var policy = AutoStartPolicy()
     let settings:GeneralSettings
     let watcher:SkydiveWatcher
@@ -839,21 +1053,33 @@ final class AlwaysOn {
     let input:InputActivity
     var locked:()->Bool = LockState.locked
     var output:()->OutputInfo? = OutputInfo.current
-    var overlayVisible:(pid_t)->Bool = OverlayProbe.visible
-    // The call guard's last complete-or-not snapshot (nil while it is not listening),
-    // and the conservative fallback for what it could not read.
+    /// Whether Skydive's overlay is on screen; nil when the window list cannot be read.
+    var overlayVisible:(pid_t)->Bool? = OverlayProbe.visibility
+    // The call guard's last complete-or-not snapshot (nil while it is not listening).
     var micSnapshot:()->InputActivity.Snapshot? = {nil}
-    var inputRunning:()->Bool = {MicGuard.anyInputRunning()}
+    /// A fresh one-time read of every process's microphone use, for when the listeners' snapshot
+    /// is missing or incomplete. Nil when Core Audio's process objects cannot be read.
+    var micReadNow:()->[InputActivity.Entry]? = {InputActivity.ProcessAPI.coreAudio.entries()}
     #if TESTING
-    /// Tests: a complete snapshot with these entries, or nil for "not listening".
+    /// Tests: a complete snapshot with these entries, or nil for "not listening" (and nothing
+    /// readable now either).
     var micEntries:()->[InputActivity.Entry]? {
         get {{ [micSnapshot] in micSnapshot().flatMap {$0.complete ? $0.entries : nil} }}
-        set {micSnapshot = { newValue().map {InputActivity.Snapshot(entries:$0,complete:true)} }}
+        set {
+            micSnapshot = { newValue().map {InputActivity.Snapshot(entries:$0,complete:true)} }
+            micReadNow = {nil}
+        }
     }
     #endif
-    // Verified Skydive process (code signature), cached per process launch.
-    var trusted:(InputActivity.Entry)->Bool = {_ in false}
-    private var trust:[SkydiveProcess:Bool] = [:]
+    /// A process's identity (pid and start time), so an allowance never carries over to a reused
+    /// pid. A pid whose start time cannot be read gets start time 0.
+    var identity:(pid_t)->SkydiveProcess = { SkydiveProcess.lookup($0) ?? SkydiveProcess(pid:$0,started:0) }
+    /// A process's signing team (MicGuard.team), cached per process launch.
+    var team:(pid_t)->String? = {_ in nil}
+    /// The signing-team read cachedTeam makes; a seam for tests.
+    var teamRead:(pid_t)->String? = MicGuard.team
+    /// Signing teams that were read, per process launch. A failed read is not kept (Opus low 3).
+    private var teams:[SkydiveProcess:String] = [:]
     var now:()->Date = Date.init
     var clock:()->Double = {ProcessInfo.processInfo.systemUptime}
 
@@ -876,7 +1102,71 @@ final class AlwaysOn {
     private(set) var prompt:OutputInfo?
     private(set) var micBlocker:String?
     private(set) var micBlockerBundle = ""
-    private var micOverride:SkydiveProcess?
+    /// "Allow anyway for this session": the call processes it was given for (Astra 4), and only
+    /// those, so a later call in another app still pauses. A set, so two call apps capturing at
+    /// once are each allowed with one click instead of taking turns (Neon A2). Persisted as those
+    /// processes' identities only (pid and start time, like autoStart.latch) so an update's
+    /// relaunch keeps them (U14). Each ends when its process ends; all end when Skydive quits.
+    /// Never any answer text. A single value (an earlier build) still reads; a Skydive process
+    /// saved by 1.0.0 never matches a call process, so it simply ends.
+    nonisolated static let micOverrideKey = "autoStart.micOverride"
+    private var micOverride = Set<SkydiveProcess>() {
+        didSet {
+            guard micOverride != oldValue else {return}
+            let sorted = micOverride.sorted {($0.pid,$0.started) < ($1.pid,$1.started)}
+            if !sorted.isEmpty, let data = try? JSONEncoder().encode(sorted) {
+                settings.defaults.set(data,forKey:Self.micOverrideKey)
+            } else {settings.defaults.removeObject(forKey:Self.micOverrideKey)}
+        }
+    }
+    nonisolated static func decodeOverride(_ data:Data)->Set<SkydiveProcess> {
+        if let list = try? JSONDecoder().decode([SkydiveProcess].self,from:data) {return Set(list)}
+        if let one = try? JSONDecoder().decode(SkydiveProcess.self,from:data) {return [one]}
+        return []
+    }
+    /// The call guard could not attribute microphone use to any process at its last check: it
+    /// pauses nothing then, rereads at every check, and Copy diagnostics says so.
+    private(set) var callAttributionFailed = false
+    /// Copy diagnostics: "off" (the switch), "unavailable" (last check could not attribute
+    /// capture to any process), else "on".
+    var callDetection:String {
+        guard settings.pauseForMic else {return "off"}
+        return callAttributionFailed ? "unavailable" : "on"
+    }
+    /// When Skydive's overlay was last seen, or a new Skydive process appeared (clock()), and the
+    /// Skydive process that was. The update gate's 30 quiet minutes count from here, for that
+    /// process only (U10, F4).
+    private(set) var lastOverlaySeen:Double?
+    /// The process by pid and start time (Neon core 5): a reused pid or a relaunch not observed
+    /// is a new process with its own quiet minutes.
+    private(set) var overlayProcess:SkydiveProcess?
+    var overlayPid:pid_t? {overlayProcess?.pid}
+    private func quietProcess(_ pid:pid_t)->SkydiveProcess {
+        if let process, process.pid == pid {return process}
+        return identity(pid)
+    }
+    func overlaySeen(pid:pid_t? = nil) {
+        lastOverlaySeen = clock()
+        if let pid = pid ?? process?.pid {overlayProcess = quietProcess(pid)}
+    }
+    /// The Skydive part of the update gate's snapshot, with monitoring on or off: a Skydive
+    /// process not seen before starts its quiet minutes now, and none running clears them.
+    func updateSkydive(_ s:inout SafeSnapshot,running pid:pid_t?) {
+        s.skydive = pid != nil
+        s.lastOverlaySeen = skydiveQuiet(pid)
+    }
+    /// The update gate's overlay read: on screen or unknown stamps that process's quiet minutes.
+    func updateOverlay(running pid:pid_t?,visible:(pid_t)->Bool?)->(visible:Bool?,lastSeen:Double?) {
+        guard let pid else {return (false,skydiveQuiet(nil))}
+        let seen = visible(pid)
+        if seen != false {overlaySeen(pid:pid)}
+        return (seen,skydiveQuiet(pid))
+    }
+    private func skydiveQuiet(_ pid:pid_t?)->Double? {
+        guard let pid else {lastOverlaySeen = nil;overlayProcess = nil;return nil}
+        if quietProcess(pid) != overlayProcess || lastOverlaySeen == nil {overlaySeen(pid:pid)}
+        return lastOverlaySeen
+    }
 
     // History identity for Recent answers and playback callbacks.
     private var recent:[Double:UUID] = [:]
@@ -909,8 +1199,9 @@ final class AlwaysOn {
         policy.latch = (settings.defaults.data(forKey:"autoStart.latch")).flatMap {
             try? JSONDecoder().decode(AutoStartPolicy.LatchRecord.self,from:$0)
         }
+        micOverride = settings.defaults.data(forKey:Self.micOverrideKey).map(Self.decodeOverride) ?? []
         micSnapshot = { [weak input] in input?.state }
-        trusted = { [weak self] entry in self?.verifiedOpenAI(entry.pid) ?? false }
+        team = { [weak self] pid in self?.cachedTeam(pid) ?? nil }
         archive.changed = { [weak self] in self?.historyUpdated() }
         input.changed = { [weak self] in self?.inputChanged() }
     }
@@ -957,16 +1248,24 @@ final class AlwaysOn {
     func skydiveChanged(from old:SkydiveProcess?,to new:SkydiveProcess?) {
         // Another Skydive (or none): no note it showed is shared any more (FINAL-03).
         endNotes()
+        skips.sessionEnded()
+        held = nil
         if old != nil {
             archive.closeSession()
             recent.removeAll()
-            micOverride = nil
+            micOverride = []
             prompt = nil
             standby = false
             absentSince = nil
             if policy.gone() == .stop {host.stop()}
         }
+        if new == nil {
+            // Skydive quit: its quiet minutes go with it; the next process starts its own.
+            lastOverlaySeen = nil
+            overlayProcess = nil
+        }
         if let new {
+            overlaySeen(pid:new.pid)
             archive.closeSession()
             prune()
             apply(policy.found(new,monitoring:host.monitoring().enabled,locked:locked()))
@@ -979,28 +1278,49 @@ final class AlwaysOn {
     // armed live mode, so the caller rescans from the new silent baseline.
     @discardableResult
     func overlayVerified()->Bool {
+        // Absent for a while before this frame: the overlay is newly up (Opus F2).
+        if let since = absentSince, clock() - since >= Self.freshAfter {overlayNew = true}
         absentSince = nil
-        guard isWatching else {return false}
+        overlaySeen()
+        guard isWatching else {overlayNew = false;return false}
         apply(policy.overlay(approved:settings.isApproved(output()?.uid)))
+        overlayNew = false
         return true
     }
+    /// While watching arms live mode: the overlay newly appeared after its absence was verified
+    /// (the capture loop saw no window for `freshAfter` seconds, or standby's probe), not one
+    /// restored after unlock or already up at a manual start. Live mode then arms without the
+    /// silent baseline, so the answer that brought the overlay up is spoken (Opus F2).
+    private(set) var overlayNew = false
+    static let freshAfter = 1.2
+    /// A probe (or the capture path entering standby) really saw the overlay absent during this
+    /// watch. Standby alone proves nothing: a watch starts in standby with the overlay possibly
+    /// already up, and its stale answer must keep the silent baseline (Opus N1, Neon A1).
+    /// Cleared whenever monitoring starts or stops.
+    private var absenceSeen = false
     func overlayAbsent() {
         let t = clock()
         if absentSince == nil {absentSince = t}
         if let since = absentSince, t - since >= Self.standbyGrace, !standby {
             standby = true
+            absenceSeen = true
             syncProbe()
         }
     }
     func probeTick() {
         guard let process, !suspended else {syncProbe();return}
-        if overlayVisible(process.pid) {
+        // A window list that cannot be read counts as the overlay on screen: never as an absence.
+        if overlayVisible(process.pid) != false {
+            overlaySeen()
             let was = standby
+            if was && isWatching && absenceSeen {overlayNew = true}
+            absenceSeen = false
             standby = false
             absentSince = nil
             syncProbe()
             if was {leftStandby()}
         } else if standby {
+            absenceSeen = true
             absenceVerified(clock())
         }
         host.tick()
@@ -1012,13 +1332,20 @@ final class AlwaysOn {
         endNotes()
         standby = enabled && watching
         absentSince = nil
+        overlayNew = false
+        absenceSeen = false
         // Monitoring only starts after an unlock check or a click.
         if enabled {suspended = false}
+        // A watch that starts while Skydive runs with no overlay on screen has seen it absent, so
+        // an overlay that appears before the first probe tick is new (Opus low 1, round 3
+        // verification). One that cannot be read, or is up, proves nothing.
+        if standby, let process {absenceSeen = overlayVisible(process.pid) == false}
         monitoringLive = enabled && !watching
         // Cleared before the listeners are synced, so stopping never leaves them running
         // for automatic audio that already ended with monitoring (Neon round 3).
         if !enabled {
             policy.monitoringStopped()
+            held = nil
             prompt = nil
             micBlocker = nil
             micBlockerBundle = ""
@@ -1116,7 +1443,6 @@ final class AlwaysOn {
         prompt = nil
         saveLatch()
     }
-    func echoPaused() {policy.echoPaused();saveLatch()}
     // The prompt's "Speak on <output>?" click. `uid` is the output that row or button
     // showed. If the route changed after it was drawn, nothing is approved: the prompt
     // follows the new output and asks again.
@@ -1132,20 +1458,27 @@ final class AlwaysOn {
         prompt = nil
         saveLatch()
         if host.monitoring().enabled {host.setAutomatic(true)}
+        // Opus F3: the answer that waited for this OK plays now, if it is under 30 seconds old.
+        if let waiting = held, clock() - waiting.at < Self.heldFor {host.playRecent(waiting.recent)}
+        held = nil
         host.refresh()
     }
     // "Allow anyway for this session" for the app the clicked row or button named
     // (`shown`). If another app took the mic since it was drawn, nothing is allowed and
     // the controls refresh to name the current one (INS-02).
+    // The allowance covers that one call process (Astra 4): another call app, or a new call
+    // process, pauses again.
     func allowMicAnyway(shown:String) {
         _ = micBlocked()
-        guard let current = micBlocker, current == shown else {
+        guard let current = micBlocker, current == shown, let call = micBlockerProcess else {
             host.refresh()
             return
         }
-        micOverride = process
+        micOverride.insert(call)
         micBlocker = nil
         micBlockerBundle = ""
+        micBlockerProcess = nil
+        _ = micBlocked()
         host.refresh()
     }
     /// The Settings footer's actions, bound to what it showed (Display.primaryAction(for:)).
@@ -1154,17 +1487,18 @@ final class AlwaysOn {
         display.allowMic = { [weak self] app in self?.allowMicAnyway(shown:app) }
         display.allowMicAlways = { [weak self] bundle in self?.alwaysAllowMic(bundle:bundle) }
     }
-    // "Always allow while <App> uses the mic": stored by bundle identifier. `shown` is
-    // the app the clicked row or button named. The blocker is checked again first: if
-    // another app took over the mic since that control was drawn, nothing is allowed
-    // and the controls refresh to name the current app (REV-06).
+    // "Always allow while <App> uses the mic": stored by the call app's bundle identifier and the
+    // signing team of the process that was using the mic. `shown` is the app the clicked row or
+    // button named. The blocker is checked again first: if another app took over the mic since
+    // that control was drawn, nothing is allowed and the controls refresh to name the current
+    // app (REV-06).
     func alwaysAllowMic(bundle shown:String) {
         _ = micBlocked()
         guard !shown.isEmpty, shown == micBlockerBundle, let name = micBlocker else {
             host.refresh()
             return
         }
-        settings.allowMicApp(shown,name:name)
+        settings.allowMicApp(shown,name:name,team:micBlockerProcess.flatMap {team($0.pid)})
         _ = micBlocked()
         host.refresh()
     }
@@ -1243,31 +1577,61 @@ final class AlwaysOn {
     // MARK: Automatic speech gate
 
     // Checked before admission and again right before every chunk plays.
-    func automaticAllowed()->Bool {
-        guard !suspended, settings.isApproved(output()?.uid) else {return false}
-        return !micBlocked()
+    func automaticAllowed()->Bool {automaticBlock() == nil && !suspended}
+    /// Why automatic speech may not play now, as a skipped answer's reason: the output waits for
+    /// an OK, or a call uses the microphone. Nil while it may (and while the Mac is locked, where
+    /// nothing is read at all).
+    func automaticBlock()->SkipReason? {
+        guard !suspended else {return nil}
+        guard settings.isApproved(output()?.uid) else {return .heldForOutput}
+        return micBlocked() ? .call : nil
     }
+    /// The process the current pause names, for "Allow anyway for this session".
+    private(set) var micBlockerProcess:SkydiveProcess?
     private func micBlocked()->Bool {
-        guard settings.pauseForMic, micOverride == nil || micOverride != process else {
+        guard settings.pauseForMic else {
+            callAttributionFailed = false
             if micBlocker != nil {micBlocker = nil;host.refresh()}
             micBlockerBundle = ""
+            micBlockerProcess = nil
             return false
         }
-        var pids = Set<pid_t>()
-        if let process {pids.insert(process.pid)}
-        let found = MicGuard.blocker(snapshot:micSnapshot(),inputRunning:inputRunning,
-                                     excluding:pids,allowed:settings.micAllowedBundles,trusted:trusted,name:MicGuard.appName)
+        // An allowance ends with its call process.
+        let alive = micOverride.filter {identity($0.pid) == $0}
+        if alive != micOverride {micOverride = alive}
+        let verdict = MicGuard.verdict(snapshot:micSnapshot(),readNow:micReadNow,identity:identity,exempt:micOverride,
+                                       allowed:{ [settings,team] entry,app in
+            settings.micAllows(bundle:entry.bundle,app:app,team:{team(entry.pid)})
+        })
+        callAttributionFailed = verdict == .unknown
+        var found:MicGuard.Blocker?
+        switch verdict {
+        case let .call(blocker): found = blocker
+        case .clear: break
+        case .unknown:
+            // Opus low 2 (round 3 verification): a read that names nothing does not lift a pause
+            // in the middle of a call. The pause stays while its call process still runs (same pid
+            // and start time); it lifts once that process is gone or a fresh read is clear.
+            if let name = micBlocker, let process = micBlockerProcess, process.started != 0,
+               identity(process.pid) == process, !micOverride.contains(process),
+               !settings.micAllows(bundle:micBlockerBundle,app:CallApps.app(for:micBlockerBundle),
+                                   team:{ [team] in team(process.pid)}) {
+                // Astra (round 4 check): "Always allow" saved during this pause lifts it too.
+                found = MicGuard.Blocker(name:name,bundle:micBlockerBundle,process:process)
+            }
+        }
         micBlockerBundle = found?.bundle ?? ""
+        micBlockerProcess = found?.process
         if found?.name != micBlocker {micBlocker = found?.name;host.refresh()}
         return found != nil
     }
-    private func verifiedOpenAI(_ pid:pid_t)->Bool {
-        guard let key = SkydiveProcess.lookup(pid) else {return false}
-        if let known = trust[key] {return known}
-        let verified = MicGuard.openAI(pid)
-        if trust.count > 64 {trust.removeAll()}
-        trust[key] = verified
-        return verified
+    private func cachedTeam(_ pid:pid_t)->String? {
+        let key = identity(pid)
+        if let known = teams[key] {return known}
+        guard let value = teamRead(pid) else {return nil}
+        if teams.count > 64 {teams.removeAll()}
+        teams[key] = value
+        return value
     }
     private func inputChanged() {
         // Not listening on purpose (watch only, stopped, locked, guard off): a late
@@ -1282,8 +1646,9 @@ final class AlwaysOn {
     }
     // INS-03: a snapshot the guard cannot trust (a listener that could not be installed, a
     // list or process it could not read) sends no notice when a call starts. While
-    // automatic audio is queued or playing, and only then, the conservative check repeats
-    // every half second, so even fully buffered audio stops within that time. No timer
+    // automatic audio is queued or playing, and only then, the check (a fresh read of every
+    // process) repeats every half second, so even fully buffered audio stops within that time
+    // once the call can be named; while nothing can be read it is also the retry. No timer
     // otherwise: it ends with that audio, a complete snapshot, the switch or the lock.
     static let fallbackInterval = 0.5
     private var fallback:Timer?
@@ -1320,7 +1685,9 @@ final class AlwaysOn {
         syncFallback()
     }
     private func clearBlocker() {
+        callAttributionFailed = false
         micBlockerBundle = ""
+        micBlockerProcess = nil
         if micBlocker != nil {micBlocker = nil;host.refresh()}
     }
     // The guard's switch or its allowed apps changed in Settings: listen (or stop)
@@ -1362,7 +1729,8 @@ final class AlwaysOn {
         for answer in gate.accepted {
             let time = newRecent && first?.0 == answer ? first?.1 : nil
             let id = record(answer,topic:topics[answer],recentTime:time)
-            if answer == text {result = id}
+            // The answer to speak, or the one answer the silent baseline took (LastNote).
+            if answer == text || (text == nil && gate.silenced && gate.accepted.count == 1) {result = id}
         }
         return result
     }
@@ -1395,6 +1763,8 @@ final class AlwaysOn {
     func playback(_ event:PlaybackEvent) {
         switch event {
         case let .queued(request):
+            // Something plays now: a skipped-answer note on the pill gives way.
+            host.note(nil)
             current = request
             currentHeard = false
             spokenTargets = Set(request.uuid.map {[$0]} ?? [])
@@ -1411,6 +1781,7 @@ final class AlwaysOn {
             let heard = spokenTargets
             spokenTargets = []
             for uuid in heard {archive.markSpoken(uuid)}
+            if request.automatic {skips.spoken(record:request.uuid)}
         case let .ended(request,audible):
             for i in notes.indices where notes[i].ticket == request.id {
                 notes[i].ended = true
@@ -1554,9 +1925,11 @@ final class AlwaysOn {
     /// Try it's playback of a found answer (Companion.guideSpeak). Without a click it is an
     /// automatic request, shared with monitoring (speakShared). A click on the button that
     /// named `confirmed` plays only while that output is still the current one, and `start`
-    /// binds the request to it as well (FINAL-02); it follows monitoring's playback of this
-    /// note while that still plays. Either way the note's history record is marked spoken
-    /// once this playback is heard (FINAL-04).
+    /// binds the request to it as well (FINAL-02). A playback of this note that is already
+    /// running is followed only through `start` (Companion.guideSpeak), which follows it only
+    /// when it is bound to the clicked output and still current, and otherwise starts a request
+    /// on that output: another output's ticket can never answer the click (POST-01). Either way
+    /// the note's history record is marked spoken once this playback is heard (FINAL-04).
     func tryItSpeak(_ text:String,automatic:Bool,on confirmed:String?,start:()->Int?)->SharedStart? {
         guard guidePlaybackAllowed(automatic:automatic) else {return nil}
         if automatic {return speakShared(text,record:nil,from:.tryIt,start:start)}
@@ -1567,7 +1940,6 @@ final class AlwaysOn {
             guard let ticket = start() else {return nil}
             return SharedStart(ticket:ticket,heard:current?.id == ticket && currentHeard)
         }
-        if let ticket = notes[i].ticket, current?.id == ticket {return SharedStart(ticket:ticket,heard:currentHeard)}
         return play(notes[i].id,start:start)
     }
     // Starts the note's playback. start() may have followed a request already playing the
@@ -1592,10 +1964,28 @@ final class AlwaysOn {
         spokenTargets.insert(record)
         if nowPlaying == nil {nowPlaying = record}
     }
+    /// Whether the request playing now carries `record` (nil: any record): its own identity, or one
+    /// attached to it afterwards, as when monitoring saves the note Try it is already playing
+    /// (spokenTargets, nowPlaying, a shared note's ticket). Read before those are cleared.
+    private func playingRecord(_ record:UUID?)->Bool {
+        guard let current else {return false}
+        func matches(_ uuid:UUID?)->Bool {uuid != nil && (record == nil || uuid == record)}
+        return matches(current.uuid) || matches(nowPlaying) || spokenTargets.contains {matches($0)}
+            || notes.contains {$0.ticket == current.id && !$0.ended && matches($0.record)}
+    }
     func forget(_ uuid:UUID) {
+        // The deleted answer stops if it plays (Astra 2), also when it plays through Try it's
+        // shared playback, which started without its identity (round 2 verification).
+        let playing = playingRecord(uuid)
+        skips.forget(uuid)
         spokenTargets.remove(uuid)
+        if nowPlaying == uuid {nowPlaying = nil}
         for i in notes.indices where notes[i].record == uuid {notes[i].record = nil}
+        // The deleted answer's text leaves Recent answers and open menus too. The dedupe digests
+        // stay, so it is not spoken again as new.
+        let times = Set(recent.filter {$0.value == uuid}.keys)
         recent = recent.filter {$0.value != uuid}
+        if !times.isEmpty || playing {host.forgotten(times,playing)}
     }
     // The History window's model. Replay goes through host.replay only while the
     // voice can start (voice files and the signed worker, VoiceReadiness), so a
@@ -1618,11 +2008,66 @@ final class AlwaysOn {
         archive.prune(before:cutoff)
     }
     func clearHistory() {
+        // A History answer that plays stops (Astra 2), Try it's shared playback of one included.
+        let playing = playingRecord(nil)
+        skips.forgetAll()
         spokenTargets = []
+        nowPlaying = nil
         endNotes()
         recent.removeAll()
         archive.clearAll()
+        // Every Recent answer goes from the menu too.
+        host.forgotten(nil,playing)
     }
+
+    // MARK: Skipped answers (LastNote, Opus F1, F3)
+
+    /// The answer automatic replies held because the output waited for an OK: its time in Recent
+    /// answers and when it was held (clock()). It plays after the OK if it is under `heldFor`
+    /// seconds old (Opus F3).
+    private var held:(recent:Double,at:Double)?
+    static let heldFor = 30.0
+    private var nextPill = 0
+    /// Monitoring did not speak an answer it read. `record` is its History entry, `recent` its time
+    /// in Recent answers (for Replay). Notes the reason and shows it on the pill.
+    func skipped(_ reason:SkipReason,record:UUID? = nil,recent:Double? = nil) {
+        let warn = skips.skipped(reason,record:record)
+        if reason == .heldForOutput, let recent {held = (recent,clock())}
+        let message:String
+        var action:PillNote.Action? = recent.map {.replay($0)}
+        switch reason {
+        case .unmarked:
+            // One note at a time says nothing; the second in a row in this session does, once.
+            guard warn else {return}
+            message = "Skydive isn’t marking its answers. A ChatGPT update may have reset its custom instructions."
+            action = .copyInstruction
+        case .heldForOutput:
+            guard let waiting = prompt ?? output() else {return}
+            message = "An answer is waiting for your OK to play on \(waiting.name). \(waiting.promptDetail)"
+            action = .speak(uid:waiting.uid,name:waiting.name)
+        case .late: message = "That answer was ready too late to play by itself."
+        case .call: message = "That answer wasn’t spoken during your call."
+        case .echo:
+            message = "Automatic replies paused for a minute. Several answers in a row can mean Skydive hears its own voice."
+            action = .resume
+        case .baseline: message = "That answer was already on screen when monitoring started."
+        case .filtered:
+            message = "Skipped an answer that looked like a code, password or link."
+            action = nil
+        }
+        nextPill &+= 1
+        host.note(PillNote(id:nextPill,message:message,action:action))
+    }
+    /// What monitoring's read showed besides the answer it may speak: unparsed notes the gate
+    /// confirmed for the first time (an unmarked answer, a refused marked one), and answers it
+    /// accepted only into the silent baseline. `automatic`: automatic replies are on now.
+    func noteRead(_ gate:ReplyGate,record:UUID?,automatic:Bool) {
+        for kind in gate.skipped {skipped(kind)}
+        if !gate.accepted.isEmpty {skips.marked()}
+        if gate.silenced && automatic {skipped(.baseline,record:record,recent:gate.recent.first?.1)}
+    }
+    /// A marked answer found while automatic replies are off by choice.
+    func answerFound() {skips.found()}
 
     // MARK: Status wording
 

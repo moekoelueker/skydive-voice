@@ -1,7 +1,9 @@
 #!/bin/bash
-# scripts/release.sh VERSION [--prepare-only] [--notes notes.txt]
+# scripts/release.sh VERSION [--prepare-only] [--critical] [--notes notes.txt]
 #
 # Release notes come from docs/release-notes/VERSION.txt (or --notes); a missing file stops it.
+# The feed's description is "What's new in VERSION" with those items, then up to three earlier
+# versions from docs/release-notes/ (docs/release-notes/README.md has the convention).
 #
 # Builds, signs, notarizes and packages Skydive Voice into dist/VERSION/:
 #   Skydive Voice.app          Developer ID, hardened runtime, secure timestamps, stapled
@@ -9,6 +11,8 @@
 #   Skydive-Voice.dmg          byte-identical copy with a stable name
 #   appcast.xml                signed feed; its enclosure is the versioned DMG
 #   release.json (sizes and SHA-256 of the DMG and the signed feed), dSYMs zip, notary logs
+# --critical marks the update critical in the feed (<sparkle:criticalUpdate/>) and in
+# release.json ("critical"); scripts/verify-release.sh checks that the two agree.
 # --prepare-only runs everything up to notarization (no Apple submission, nothing stapled)
 # so the signing and the disk image can be checked first. Nothing is uploaded either way.
 # A later full run replaces a prepare-only output. A notarized release in dist/VERSION is
@@ -24,13 +28,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
 
-usage() { echo 'Usage: scripts/release.sh VERSION [--prepare-only] [--notes notes.txt]' >&2; exit 2; }
+usage() { echo 'Usage: scripts/release.sh VERSION [--prepare-only] [--critical] [--notes notes.txt]' >&2; exit 2; }
 [[ $# -ge 1 ]] || usage
 version=$1; shift
-prepare=0; notes=""; notes_given=0
+prepare=0; critical=0; notes=""; notes_given=0
 while [[ $# -gt 0 ]]; do
   case $1 in
     --prepare-only) prepare=1; shift ;;
+    --critical) critical=1; shift ;;
     --notes) [[ $# -ge 2 ]] || usage; notes=$2; notes_given=1; shift 2 ;;
     *) usage ;;
   esac
@@ -112,7 +117,7 @@ case $out_state in
   *) fail "unexpected state of dist/$version: $out_state" ;;
 esac
 mkdir -p "$out"
-echo "Skydive Voice $version ($build), $( [[ $prepare == 1 ]] && echo 'prepare only' || echo 'full release' )"
+echo "Skydive Voice $version ($build), $( [[ $prepare == 1 ]] && echo 'prepare only' || echo 'full release' )$( [[ $critical == 1 ]] && echo ', critical update' || true )"
 
 # ---------------------------------------------------------------- clean build
 step "Clean build, signed with $identity"
@@ -205,23 +210,25 @@ length=$(sed -n 's/.*length="\([0-9]*\)".*/\1/p' <<< "$signed")
 [[ -n "$signature" && "$length" == "$(stat -f%z "$dmg")" ]] || fail "sign_update gave no usable signature"
 xcrun swift scripts/edsig.swift "$dmg" "$signature" "$(plist SUPublicEDKey "$app/Contents/Info.plist")" \
   || fail "the DMG signature does not verify against the app's SUPublicEDKey"
+critical_flag=()
+[[ $critical == 1 ]] && critical_flag=(--critical)
 python3 scripts/appcast.py --version "$version" --build "$build" --url "$dmg_url" --length "$length" \
-  --signature "$signature" --output "$out/appcast.xml" --notes "$notes"
+  --signature "$signature" --output "$out/appcast.xml" --notes "$notes" --history docs/release-notes ${critical_flag[@]+"${critical_flag[@]}"}
 scripts/sparkle-sign.sh "$out/appcast.xml"
 scripts/sparkle-sign.sh --verify "$out/appcast.xml" >/dev/null || fail "the signed feed does not verify"
 # verify-release.sh compares the published feed with exactly these bytes.
 feed_length=$(stat -f%z "$out/appcast.xml")
 feed_sha=$(shasum -a 256 "$out/appcast.xml" | cut -d' ' -f1)
 
-python3 - "$out" "$version" "$build" "$dmg_url" "$feed" "$sha" "$length" "$signature" "$prepare" "$feed_length" "$feed_sha" <<'EOF'
+python3 - "$out" "$version" "$build" "$dmg_url" "$feed" "$sha" "$length" "$signature" "$prepare" "$feed_length" "$feed_sha" "$critical" <<'EOF'
 import json, subprocess, sys
-out, version, build, url, feed, sha, length, signature, prepare, feed_length, feed_sha = sys.argv[1:]
+out, version, build, url, feed, sha, length, signature, prepare, feed_length, feed_sha, critical = sys.argv[1:]
 commit = subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
 dirty = bool(subprocess.run(['git', 'status', '--porcelain'], capture_output=True, text=True).stdout.strip())
 json.dump({'version': version, 'build': int(build), 'dmg': 'Skydive-Voice-%s.dmg' % version, 'stableDmg': 'Skydive-Voice.dmg',
            'downloadURL': url, 'feed': feed, 'sha256': sha, 'length': int(length), 'edSignature': signature,
            'feedLength': int(feed_length), 'feedSha256': feed_sha,
-           'notarized': prepare == '0', 'sourceCommit': commit, 'sourceDirty': dirty},
+           'notarized': prepare == '0', 'critical': critical == '1', 'sourceCommit': commit, 'sourceDirty': dirty},
           open(out + '/release.json', 'w'), indent=2)
 EOF
 

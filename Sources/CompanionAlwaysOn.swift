@@ -29,7 +29,12 @@ extension Companion {
             replay: { [unowned self] text,uuid in
                 self.panel.preferredScreen = nil
                 self.speak(text,automatic:false,preview:true,entry:uuid)
-            })
+            },
+            note: { [unowned self] note in self.showNote(note) },
+            playRecent: { [unowned self] time in self.playRecent(time) },
+            forgotten: { [unowned self] times,stop in self.forgotten(times,stop:stop) })
+        display.noteAction = { [weak self] action in self?.noteAction(action) }
+        display.dismissNote = { [weak self] in self?.showNote(nil) }
         always.settings.openHistory = { [weak self] in self?.openHistory() }
         // Coalesced, loaded off the main thread (HistoryModel.scheduleReload).
         // Standby: the worker's verified-absence clock keeps running on the metadata probe,
@@ -67,7 +72,10 @@ extension Companion {
     func armLive(_ automatic:Bool) {
         let device = outputDevice()
         let auto = automatic && routeObserverOK && device != 0
+        let fresh = always.overlayNew
         begin(auto:auto,device:auto ? device : 0,prompt:false)
+        // The overlay newly appeared while watching: its first answer is new (Opus F2).
+        if fresh {gate.armFresh(at:now())}
         message = auto ? "Automatic replies on" : ""
         icon()
     }
@@ -75,7 +83,13 @@ extension Companion {
         guard controls.enabled else {return}
         if on {
             let device = outputDevice()
-            guard routeObserverOK, device != 0 else {return}
+            // The output cannot be read or followed: say so instead of a click doing nothing
+            // (Neon core 9).
+            guard routeObserverOK, device != 0 else {
+                message = "Can’t read the audio output. Manual playback only"
+                icon()
+                return
+            }
             controls.automatic = true
             approvedOutput = device
             message = "Automatic replies on"
@@ -146,6 +160,56 @@ extension Companion {
     @objc func approveOutput(_ sender:NSMenuItem) {always.approvePrompt(uid:sender.representedObject as? String)}
     @objc func allowMic(_ sender:NSMenuItem) {always.allowMicAnyway(shown:sender.representedObject as? String ?? "")}
     @objc func alwaysAllowMic(_ sender:NSMenuItem) {always.alwaysAllowMic(bundle:sender.representedObject as? String ?? "")}
+
+    // MARK: Skipped-answer notes on the pill (LastNote)
+
+    /// Shows `note` on the pill while nothing plays (nil hides it). It hides by itself after a
+    /// while, never takes focus, and VoiceOver reads it.
+    func showNote(_ note:PillNote?) {
+        guard display.note != note else {return}
+        display.note = note
+        panel.preferredScreen = nil
+        panel.update(prefs,display,speech)
+        guard let note else {return}
+        let id = note.id
+        let wait:Double = note.action == nil ? 10 : 20
+        DispatchQueue.main.asyncAfter(deadline:.now()+wait) { [weak self] in
+            guard let self, self.display.note?.id == id else {return}
+            self.showNote(nil)
+        }
+        NSAccessibility.post(element:NSApp as Any,notification:.announcementRequested,
+                             userInfo:[.announcement:note.message,.priority:NSAccessibilityPriorityLevel.high.rawValue])
+    }
+    func noteAction(_ action:PillNote.Action) {
+        showNote(nil)
+        switch action {
+        case .copyInstruction:
+            copyFormat(false)
+            showNote(PillNote(id:-1,message:"Copied. Paste it into ChatGPT Settings > Skydive > Custom instructions.",action:nil))
+        case let .speak(uid,_): always.approvePrompt(uid:uid)
+        case let .replay(time): playRecent(time)
+        case .resume:
+            controls.resumeEcho()
+            if message == "Frequent replies. Auto paused" {message = controls.automatic ? "Automatic replies on" : ""}
+            icon()
+        }
+    }
+    /// History deleted answers: they leave Recent answers and any open menu, and stop if they play.
+    func forgotten(_ times:Set<Double>?,stop:Bool) {
+        gate.forgetRecent(times)
+        if gate.recent.isEmpty {lateReply = false}
+        if stop {speech.stop()}
+        if tracking {menu.cancelTracking()}
+        menu.removeAllItems()
+        icon()
+    }
+    /// The Recent answer with this time, as its menu row plays it.
+    func playRecent(_ time:Double) {
+        gate.expire(at:now())
+        guard let match = gate.recent.first(where:{$0.1 == time}) else {return}
+        panel.preferredScreen = nil
+        speak(match.0,automatic:false,entry:always.entry(forRecent:time))
+    }
 
     @objc func openHistory() {
         if always.window == nil {

@@ -4,7 +4,9 @@
 # Fails unless the packaged app's Info.plist says exactly what this release announces:
 # version, build, bundle identifier, update feed, the Sparkle public key the keychain signs
 # with, both Sparkle verification switches on (SUVerifyUpdateBeforeExtraction and
-# SURequireSignedFeed), and no update-rehearsal marker or App Transport Security exception.
+# SURequireSignedFeed), daily checks and automatic install on by default (SUEnableAutomaticChecks,
+# SUAutomaticallyUpdate, SUScheduledCheckInterval 86400), and no update-rehearsal marker or App
+# Transport Security exception.
 # scripts/release.sh runs it before anything is notarized (INS-13), so a build from another
 # Info.plist can never ship under this release's appcast.
 set -euo pipefail
@@ -23,6 +25,10 @@ expect SUFeedURL "$feed"
 expect SUPublicEDKey "$key"
 expect SUVerifyUpdateBeforeExtraction true
 expect SURequireSignedFeed true
+# 1.0.1: daily checks and automatic install on by default, so Sparkle never asks (U2, U20).
+expect SUEnableAutomaticChecks true
+expect SUAutomaticallyUpdate true
+expect SUScheduledCheckInterval 86400
 for forbidden in SVUpdateRehearsal NSAppTransportSecurity; do
   [[ -z "$(value "$forbidden")" ]] || problems+=("$forbidden must not ship")
 done

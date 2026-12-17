@@ -1,4 +1,5 @@
 import AppKit
+import Security
 
 // Windows in a menu bar app.
 //
@@ -57,7 +58,8 @@ enum AppWindows {
             item("Hide Others","hideOtherApplications:","h",[.command,.option]),
             item("Show All","unhideAllApplications:"),
             .separator(),
-            item("Quit Skydive Voice","terminate:","q")
+            // The app delegate's quit(): an explicit Quit is never held back by an update (U11).
+            item("Quit Skydive Voice","quit","q")
         ])
         _ = menu("File",[item("Close","performClose:","w")])
         _ = menu("Edit",[
@@ -91,28 +93,163 @@ enum SingleInstance {
     // Only an older copy that is still running wins. Two copies started at the same
     // moment (a login item and a double-click) agree on one of them instead of both
     // quitting, and a copy on its way out (an update relaunch) never makes the new one quit.
+    // Used only for copies of a version before the instance lock, which do not hold it.
     static func copyToYieldTo(me:Copy,others:[Copy])->Copy? {
         others.filter {!$0.terminated && $0.pid != me.pid && ($0.launched < me.launched || ($0.launched == me.launched && $0.pid < me.pid))}
             .min {($0.launched,$0.pid) < ($1.launched,$1.pid)}
     }
-    // Another copy with this bundle id (for example one in a disk image and
-    // one in Applications) is already running: bring it forward and step aside.
-    // Returns true when this process should exit.
+
+    /// Where a copy runs. One on a disk image or a path macOS translocated is transient: it
+    /// exists only to be moved to Applications.
+    enum Place:Equatable { case applications, other, transient }
+    static func place(_ url:URL?)->Place {
+        guard let url else {return .other}
+        if AppLocation.translocated(url) || url.path.hasPrefix("/Volumes/") || AppLocation.readOnly(url) {return .transient}
+        let folder = url.deletingLastPathComponent().standardizedFileURL.path
+        let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").standardizedFileURL.path
+        return folder == "/Applications" || folder == home ? .applications : .other
+    }
+
+    /// What a new copy does about the copy that holds the instance lock (nil: none does).
+    /// It steps aside only for this very app, signed the same way and not quitting; an installed
+    /// copy never steps aside for one on a disk image or translocated, it asks that one to quit
+    /// (Neon 3 #1).
+    enum Decision:Equatable { case run, yield, askToQuit }
+    static func decide(me:Place,holder:(place:Place,sameSigner:Bool,quitting:Bool)?)->Decision {
+        guard let holder, holder.sameSigner, !holder.quitting else {return .run}
+        if me == .applications && holder.place == .transient {return .askToQuit}
+        return .yield
+    }
+
+    /// The instance lock: an exclusive flock(2) on ~/Library/Caches/<bundle id>/instance.lock, so
+    /// rehearsal builds have their own. Not the temporary folder: macOS deletes files there that
+    /// were not touched for days, and a second copy would then lock a new file (Opus N3). The kernel drops it when the
+    /// process ends, however it ends. The file says who holds it and whether that copy is
+    /// quitting: a copy still tearing down (an update or Move to Applications relaunch) is waited
+    /// for, never yielded to, so the new copy is never the one that quits (Neon 3 #1).
+    final class Lock {
+        let fd:Int32
+        init?(path:String) {
+            fd = open(path,O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,0o600)
+            guard fd >= 0 else {return nil}
+        }
+        func tryLock()->Bool {flock(fd,LOCK_EX | LOCK_NB) == 0}
+        /// The holder writes its pid and state; only the holder ever writes.
+        func stamp(_ pid:pid_t,quitting:Bool) {
+            let text = "\(pid) \(quitting ? "quitting" : "running")\n"
+            _ = ftruncate(fd,0)
+            _ = text.withCString {pwrite(fd,$0,strlen($0),0)}
+        }
+        func holder()->(pid:pid_t,quitting:Bool)? {
+            var buffer = [UInt8](repeating:0,count:64)
+            let count = pread(fd,&buffer,buffer.count,0)
+            guard count > 0 else {return nil}
+            let parts = String(decoding:buffer.prefix(count),as:UTF8.self).split(whereSeparator:\.isWhitespace)
+            guard parts.count >= 2, let pid = pid_t(parts[0]), pid > 0 else {return nil}
+            return (pid,parts[1] == "quitting")
+        }
+        func close() {_ = Darwin.close(fd)}
+    }
+
+    /// Takes the lock, retrying for `wait` seconds, or for `quittingWait` while the holder says
+    /// it is quitting. False when another copy kept it.
+    static func acquire(_ lock:Lock,wait:Double = 2,quittingWait:Double = 20,
+                        sleep:(Double)->Void = {Thread.sleep(forTimeInterval:$0)},
+                        clock:()->Double = {ProcessInfo.processInfo.systemUptime})->Bool {
+        let start = clock()
+        while true {
+            if lock.tryLock() {return true}
+            let limit = lock.holder()?.quitting == true ? quittingWait : wait
+            if clock() - start >= limit {return false}
+            sleep(0.05)
+        }
+    }
+
+    /// This user's Caches folder.
+    static var defaultCaches:URL {
+        FileManager.default.urls(for:.cachesDirectory,in:.userDomainMask).first
+            ?? URL(fileURLWithPath:NSHomeDirectory()).appendingPathComponent("Library/Caches",isDirectory:true)
+    }
+    /// The lock file's path, its folder created private to this user; nil when that fails.
+    static func lockPath(id:String,caches:URL = defaultCaches)->String? {
+        let folder = caches.appendingPathComponent(id,isDirectory:true)
+        do {
+            try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        } catch {return nil}
+        return folder.appendingPathComponent("instance.lock").path
+    }
+
+    private static var held:Lock?
+    /// applicationWillTerminate: the lock stays held until the process ends, but a copy opened
+    /// meanwhile waits for this one instead of stepping aside for it.
+    static func quitting() {held?.stamp(getpid(),quitting:true)}
+
+    /// This process runs the app, unless another copy does: then that copy comes forward and this
+    /// one exits. Returns true when this process should exit.
     static func yieldToRunningCopy()->Bool {
         guard let id = Bundle.main.bundleIdentifier else {return false}
         let me = ProcessInfo.processInfo.processIdentifier
-        let apps = NSRunningApplication.runningApplications(withBundleIdentifier:id)
+        let mine = place(Bundle.main.bundleURL)
+        guard let path = lockPath(id:id), let lock = Lock(path:path) else {return yieldToEarlierVersion(id:id,me:me,place:mine)}
+        if acquire(lock) {
+            lock.stamp(me,quitting:false)
+            held = lock
+            // A copy of a version before the lock does not hold it: the process list decides.
+            return yieldToEarlierVersion(id:id,me:me,place:mine)
+        }
+        let stamp = lock.holder()
+        let running = stamp.flatMap {NSRunningApplication(processIdentifier:$0.pid)}
+            .flatMap {$0.bundleIdentifier == id && !$0.isTerminated ? $0 : nil}
+        switch decide(me:mine,holder:running.map {(place($0.bundleURL),sameSigner($0.processIdentifier),stamp?.quitting == true)}) {
+        case .yield:
+            lock.close()
+            bringForward(running!)
+            return true
+        case .askToQuit:
+            // The disk image's copy waits in its Move step: it quits, and this copy runs.
+            running!.terminate()
+            if acquire(lock,wait:5) {lock.stamp(me,quitting:false);held = lock} else {lock.close()}
+            return false
+        case .run:
+            lock.close()
+            return false
+        }
+    }
+
+    /// Copies from before the instance lock: the oldest still running wins, after a copy on its
+    /// way out had two seconds to go, and only under the same rules as a lock holder.
+    private static func yieldToEarlierVersion(id:String,me:pid_t,place mine:Place)->Bool {
         func copy(_ app:NSRunningApplication)->Copy {
             // A launch date not known yet counts the same for every copy, so two such copies
             // agree by pid and never both step aside (Neon P1b-5).
             Copy(pid:app.processIdentifier,launched:app.launchDate ?? .distantFuture,terminated:app.isTerminated)
         }
-        let mine = Copy(pid:me,launched:NSRunningApplication.current.launchDate ?? .distantFuture,terminated:false)
-        guard let chosen = copyToYieldTo(me:mine,others:apps.map(copy)),
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier:id)
+        let myCopy = Copy(pid:me,launched:NSRunningApplication.current.launchDate ?? .distantFuture,terminated:false)
+        guard let chosen = copyToYieldTo(me:myCopy,others:apps.map(copy)),
               let other = apps.first(where:{$0.processIdentifier == chosen.pid}) else {return false}
+        for _ in 0..<40 where !other.isTerminated && kill(other.processIdentifier,0) == 0 {Thread.sleep(forTimeInterval:0.05)}
+        guard !other.isTerminated, kill(other.processIdentifier,0) == 0,
+              decide(me:mine,holder:(place(other.bundleURL),sameSigner(other.processIdentifier),false)) == .yield else {return false}
+        bringForward(other)
+        return true
+    }
+
+    /// The running process is this app, signed the same way (its designated requirement).
+    static func sameSigner(_ pid:pid_t)->Bool {
+        var me:SecCode?, mine:SecStaticCode?, requirement:SecRequirement?, guest:SecCode?
+        let attributes = [kSecGuestAttributePid as String:NSNumber(value:pid)] as CFDictionary
+        guard SecCodeCopySelf([],&me) == errSecSuccess, let me,
+              SecCodeCopyStaticCode(me,[],&mine) == errSecSuccess, let mine,
+              SecCodeCopyDesignatedRequirement(mine,[],&requirement) == errSecSuccess, let requirement,
+              SecCodeCopyGuestWithAttributes(nil,attributes,[],&guest) == errSecSuccess, let guest else {return false}
+        return SecCodeCheckValidity(guest,[],requirement) == errSecSuccess
+    }
+
+    private static func bringForward(_ other:NSRunningApplication) {
         if let url = other.bundleURL {
-            // Opening the running copy's own bundle sends it a reopen event,
-            // which shows its Settings window.
+            // Opening the running copy's own bundle sends it a reopen event, which
+            // continues an unfinished Setup Guide, or shows its Settings window.
             let done = DispatchSemaphore(value:0)
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.activates = true
@@ -121,6 +258,5 @@ enum SingleInstance {
         } else {
             other.activate()
         }
-        return true
     }
 }

@@ -97,6 +97,9 @@ enum HistoryText {
         let base = trimmed.isEmpty ? "Answer" : trimmed
         return cut ? base + "…" : base
     }
+    /// Answers are kept whole (Neon shell 1: they were cut at 500 characters, and Replay and
+    /// Copy lost the rest). The bound only stops a runaway read; questions keep 500.
+    static let answerLimit = 20_000
     static func clean(_ value:String?,limit:Int = 500)->String? {
         guard let value else {return nil}
         let text = value.split(whereSeparator:\.isNewline).joined(separator:" ").trimmingCharacters(in:.whitespaces)
@@ -365,7 +368,7 @@ final class HistoryStore {
     @discardableResult
     func record(_ uuid:UUID,_ text:String,topic:String? = nil,spoken:Bool = false,at date:Date = Date(),
                 skydive:SkydiveProcess? = nil)->Bool {
-        guard let text = HistoryText.clean(text) else {return false}
+        guard let text = HistoryText.clean(text,limit:HistoryText.answerLimit) else {return false}
         let topic = HistoryText.clean(topic,limit:120)
         let time = date.timeIntervalSince1970
         var session = current

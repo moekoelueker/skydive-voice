@@ -77,7 +77,16 @@ protocol PCMPlayer: AnyObject {
     func pause(_ value:Bool)
     func seek(_ seconds:Int) throws
     func stop()
-    func enqueue(_ samples:[Float], last:Bool, finished:@escaping ()->Void) throws
+    /// `finished` runs once the last buffer played back to its end, or a seek went past the end.
+    /// Its argument says whether the output verifiably rendered this request (`rendered`, read
+    /// before the player stops): a seek past the end of audio never rendered is not hearing it.
+    func enqueue(_ samples:[Float], last:Bool, finished:@escaping (_ rendered:Bool)->Void) throws
+    /// The output has rendered some of this request's audio (not only scheduled it). Approval
+    /// of an output and "heard" wait for this (Astra 3).
+    var rendered: Bool {get}
+}
+extension PCMPlayer {
+    var rendered: Bool {count > 0}
 }
 
 // Keep just the current reply. Rescheduling samples never calls Kokoro or Skydive.
@@ -96,7 +105,7 @@ final class Player: PCMPlayer {
     private let format = AVAudioFormat(standardFormatWithSampleRate:24000,channels:1)!
     private var serial = 0
     private var audio = [Float]()
-    private var completion: (() -> Void)?
+    private var completion: ((Bool) -> Void)?
     private var offset = 0
     private var paused = false
     private var frozen = 0
@@ -108,6 +117,10 @@ final class Player: PCMPlayer {
     private let route:OutputRoute
     /// Bound for the current request: the unit was pointed at `output` before the engine started.
     private var bound = false
+    /// The engine saw a configuration change (a format, Bluetooth profile, sleep or sample-rate
+    /// change): its graph may sit on the old hardware format even on the same device, so the next
+    /// request rebuilds it (Neon audio 1).
+    private(set) var stale = false
     var output:OutputTarget? {didSet {if output != oldValue {bound = false}}}
     /// The engine stopped by itself (a route, format or Bluetooth profile change):
     /// whatever was playing is gone. Speech ends the request instead of waiting.
@@ -117,9 +130,32 @@ final class Player: PCMPlayer {
         get {speed}
         set {speed = max(0.75,min(3,newValue));pitch.rate = speed}
     }
+    /// The bound output rendered samples of this request: the player node's own clock moved
+    /// past its start, which only happens while the device pulls audio from it.
+    /// Sticky for the request: a paused or re-seeked node no longer reports what it played.
+    var rendered:Bool {
+#if TESTING
+        if manual && !verifiesRender {return count > 0}
+#endif
+        return renderSeen || renderingNow
+    }
+    /// Render progress already seen for this request, kept across pause and seek.
+    private var renderSeen = false
+    /// A render time the player's clock can be read from. Only a valid sample time is: a render
+    /// time with only a host time (or neither clock) can make playerTime throw or misread.
+    static func readable(_ time:AVAudioTime?)->Bool {time?.isSampleTimeValid == true}
+    private var renderingNow:Bool {
+        guard count > 0, let time = node.lastRenderTime, Self.readable(time),
+              let played = node.playerTime(forNodeTime:time) else {return false}
+        return played.sampleTime > 0
+    }
+    /// Before the node pauses or restarts (its player time then reads nil or starts over).
+    private func keepRender() {if renderingNow {renderSeen = true}}
     var position:Int {
         if paused {return frozen}
-        guard let time = node.lastRenderTime, let played = node.playerTime(forNodeTime:time) else {return offset}
+        // Read as renderingNow reads it: only a render time with a valid sample time.
+        guard let time = node.lastRenderTime, Self.readable(time),
+              let played = node.playerTime(forNodeTime:time) else {return offset}
         return min(count,offset + max(0,Int(played.sampleTime)))
     }
     /// `unit` and `route` are Core Audio's unless a test plays its part.
@@ -151,13 +187,15 @@ final class Player: PCMPlayer {
     }
     /// A new engine, whose output starts on the system default output.
     private func rebuild() {
+        stale = false
         engine.stop()
         engine = AVAudioEngine()
         node = AVAudioPlayerNode()
         pitch = AVAudioUnitTimePitch()
         wire()
     }
-    private func configurationChanged() {
+    func configurationChanged() {
+        stale = true
         // No completion callback arrives after this, so a request would hang as playing.
         guard count > 0 else {engine.reset();return}
         stop()
@@ -171,6 +209,7 @@ final class Player: PCMPlayer {
         audio = []
         completion = nil
         paused = false
+        renderSeen = false
         offset = 0
         frozen = 0
         // The next request names its own output.
@@ -190,7 +229,7 @@ final class Player: PCMPlayer {
             // A fresh engine starts on the default output. One left on another device (an earlier
             // request there) is replaced, not re-pointed: Core Audio answers a new device with a
             // configuration change that stops the engine a moment after it starts.
-            if unit.device(engine) != output.device {rebuild()}
+            if stale || unit.device(engine) != output.device {rebuild()}
             guard unit.device(engine) == output.device, route.defaultDevice() == output.device,
                   unit.bind(engine,output.device) else {throw VoiceIssue.failed}
             bound = true
@@ -199,16 +238,20 @@ final class Player: PCMPlayer {
     }
     func pause(_ value:Bool) {
         guard value != paused else {return}
-        if value {frozen = position; node.pause()}
+        if value {frozen = position; keepRender(); node.pause()}
         paused = value
         if !value && count > 0 {node.play()}
     }
     func seek(_ seconds:Int) throws {
         guard count > 0 else {return}
         let target = max(0,position + Int(Double(seconds) * 24000 * Double(rate)))
+        keepRender()
         if target >= count, let done = completion {
+            // Skipping to the end is not playing to it: only render progress already verified
+            // counts as heard (Astra, round 2 verification).
+            let heard = rendered
             stop()
-            done()
+            done(heard)
             return
         }
         // Before the tail is ready, keep a small lead-in at the buffered edge.
@@ -220,7 +263,7 @@ final class Player: PCMPlayer {
         frozen = start
         try schedule(from:start)
     }
-    func enqueue(_ samples:[Float], last:Bool, finished:@escaping ()->Void) throws {
+    func enqueue(_ samples:[Float], last:Bool, finished:@escaping (Bool)->Void) throws {
         guard !samples.isEmpty else {throw VoiceIssue.failed}
         let start = count
         audio.append(contentsOf:samples)
@@ -244,8 +287,9 @@ final class Player: PCMPlayer {
             guard last else {return}
             DispatchQueue.main.async {
                 guard let self, self.serial == ticket, let done = self.completion else {return}
+                let heard = self.rendered
                 self.stop()
-                done()
+                done(heard)
             }
         }
         if !paused && !node.isPlaying {node.play()}
@@ -254,6 +298,8 @@ final class Player: PCMPlayer {
     /// Renders offline from now on, rebuilt engines included. Offline rendering reaches no device,
     /// so there is nothing to bind, unless a test passed a stand-in for Core Audio's unit.
     private var manual = false
+    /// Offline rendering counts as heard at once unless a test asks for real render progress.
+    var verifiesRender = false
     /// The device the engine's output was on when each buffer was scheduled (0 offline).
     private(set) var scheduledOn:[AudioDeviceID] = []
     func offline() throws {
@@ -281,7 +327,15 @@ final class Player: PCMPlayer {
 /// than the worker takes in one request (180 characters, split at a space).
 func segments(_ text:String) -> [String] {
     let text = text.split(whereSeparator:\.isWhitespace).joined(separator:" ")
-    return firstSentence(text).flatMap {fit($0,limit:180)}
+    // A piece with no letter or digit ("...", ")") gives Kokoro nothing to say and ended the whole
+    // reply mid-sentence: it joins the piece before it while that stays within the worker's 180
+    // characters, or is dropped (Neon audio 2).
+    var pieces:[String] = []
+    for piece in firstSentence(text).flatMap({fit($0,limit:180)}) {
+        if piece.rangeOfCharacter(from:.alphanumerics) != nil {pieces.append(piece)}
+        else if let last = pieces.last, last.count + 1 + piece.count <= 180 {pieces[pieces.count-1] = last + " " + piece}
+    }
+    return pieces
 }
 private func fit(_ text:String,limit:Int) -> [String] {
     var rest = Substring(text), pieces:[String] = []
@@ -348,7 +402,13 @@ final class Speech {
         self.player = player
         self.makeWorker = makeWorker
         self.route = route
-        (player as? Player)?.interrupted = { [weak self] in self?.stop() }
+        // The output changed under the request: it ends, and the status says why (Neon audio 1).
+        (player as? Player)?.interrupted = { [weak self] in
+            guard let self else {return}
+            self.stop()
+            self.status = Self.outputChanged
+            self.changed()
+        }
     }
     /// The output the current request is bound to (VERIFY-01), nil when none is playing.
     private(set) var output:OutputTarget?
@@ -367,6 +427,7 @@ final class Speech {
     private var job = 0
     private(set) var playing = false
     private(set) var status = "Voice idle"
+    static let outputChanged = "Audio output changed. Replay to listen"
     var onFailure: () -> Void = {}
     var changed: () -> Void = {}
     /// Per-request playback events, delivered on the main queue in order.
@@ -405,7 +466,7 @@ final class Speech {
         paused.toggle()
         player.pause(paused)
         // A request paused before its first audio is heard only when it resumes.
-        if !paused && buffered {markAudible()}
+        if !paused && buffered {confirmAudible(job)}
         status = paused ? "Paused" : (buffered ? "Speaking" : "Preparing reply")
         changed()
     }
@@ -425,6 +486,15 @@ final class Speech {
         utterance = nil
         audible = false
         if let ended {events(.ended(ended,audible:heard))}
+    }
+    /// Heard only once the output really rendered some of it (Astra 3): checked now and then every
+    /// 50 ms for up to 3 s while this request plays unpaused. A device that never pulls audio
+    /// (gone, stuck, interrupted before the first sample) leaves it unheard.
+    private func confirmAudible(_ ticket:Int,tries:Int = 60) {
+        guard job == ticket, playing, !paused, !audible else {return}
+        if player.rendered {markAudible();return}
+        guard tries > 0 else {return}
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.05) { [weak self] in self?.confirmAudible(ticket,tries:tries-1) }
     }
     private func markAudible() {
         guard let utterance, !audible else {return}
@@ -534,8 +604,16 @@ final class Speech {
         if engine == nil {io = DispatchQueue(label:"local.voice.kokoro",qos:.userInitiated)}
         let worker = engine ?? makeWorker()
         engine = worker
-        busy = true
         let chunks = segments(answer)
+        // Nothing speakable (blank, or only punctuation): end now instead of hanging as playing
+        // until the request expires (Neon audio 2).
+        guard !chunks.isEmpty else {
+            stop()
+            status = "Nothing to read aloud"
+            changed()
+            return
+        }
+        busy = true
         io.async { [weak self] in
             do {
                 if !worker.loaded {try worker.load()}
@@ -547,14 +625,17 @@ final class Speech {
                         if last {self.busy = false}
                         guard valid(i == 0) else {self.stop();return}
                         do {
-                            try self.player.enqueue(samples,last:last) { [weak self] in
+                            try self.player.enqueue(samples,last:last) { [weak self] rendered in
                                 guard let self, self.job == ticket else {return}
+                                // Played back (or skipped) to the end: heard only if the output
+                                // verifiably rendered some of it (Astra, round 2 verification).
+                                if rendered {self.markAudible()}
                                 self.endPlayback()
                                 self.status = "Kokoro ready"
                                 self.changed()
                             }
-                            // Scheduled and not paused: the player is sounding it now.
-                            if !self.paused {self.markAudible()}
+                            // Scheduled and not paused: heard once the output renders it.
+                            if !self.paused {self.confirmAudible(ticket)}
                             self.status = self.paused ? "Paused" : "Speaking"
                             self.changed()
                         } catch {

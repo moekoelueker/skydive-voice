@@ -23,6 +23,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
         prefs.appearance.apply()
         prefs.themeChanged = { appearance in appearance.apply() }
         display.permission = { [weak self] in self?.settings() }
+        display.recheckAccess = { [weak self] in self?.recheckAccess() }
         display.disable = { [weak self] in self?.turnOff() }
         // Settings' buttons carry the output and app they named (INS-02).
         always.connect(display)
@@ -62,8 +63,20 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func togglePause() {speech.togglePause()}
     @objc func openPreferences() {preferences.show()}
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool {
-        if moveGate {openSetupGuide()} else {openPreferences()}
+        // While setup is unfinished, opening the app again (Finder, Spotlight, macOS's Quit &
+        // Reopen, a second copy stepping aside) continues the guide at its step, never Settings.
+        if moveGate {openSetupGuide()}
+        else if SetupGuideModel.reopensGuide(SetupState.defaults,needsMove:false) {showSetupGuide(fromMenu:false)} // AppRelease.swift
+        else {openPreferences()}
         return true
+    }
+    /// Settings' "Screen Recording needed" footer, while on screen (AccessWatch): once this copy
+    /// may record, the failure clears and automatic start arms again by itself.
+    func recheckAccess() {
+        guard captureStatus == CaptureIssue.denied.rawValue, ScreenAccess.preflight() else {return}
+        captureStatus = "Monitoring off"
+        always.reevaluate()
+        icon()
     }
     /// Running from the disk image or a translocated copy (R47, REV-15): nothing but the
     /// move step and Quit, before any normal service (monitoring, history, login item,
@@ -86,6 +99,8 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var pid: pid_t?
     var approvedOutput: AudioDeviceID = 0
     var scan: Task<Void,Never>?
+    /// The scan `scan` holds: a cancelled scan that unwinds later never clears its successor (Neon 4 #3).
+    var scanToken = 0
     var generation = 0
     var source = OverlaySource()
     var scanStarted = 0.0
@@ -95,6 +110,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lateReply = false
     private var lastIconState = -1
     private var lastTip = ""
+    private var lastLabel = ""
 
     func manageTimer() {
         // Capture ticks only for a verified Skydive with a visible overlay.
@@ -113,6 +129,8 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         menu.delegate = self
         item.menu = menu
+        // A copy on the disk image or translocated only offers the move: it changes no
+        // preference and starts no updater (Neon 4 #6).
         if AppLocation.needsMove() {
             moveGate = true
             item.button?.image = VoiceIcon.outline
@@ -120,6 +138,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
             openSetupGuide() // Release: the guide's move step (AppRelease.swift)
             return
         }
+        migrateUpdates() // Release: the one-time 1.0.0 update move, before anything reads it (AppRelease.swift)
         setupUI()
         speech.onFailure = { [weak self] in self?.controls.failed(at:now()) }
         let center = NSWorkspace.shared.notificationCenter
@@ -138,13 +157,10 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
         routeObserverOK = result == noErr
         installAlwaysOn()
         icon()
-        let guided = startRelease() // Release: updates, voice files, first-run Setup Guide (AppRelease.swift)
-        if CommandLine.arguments.contains("--settings") {
-            openPreferences()
-        } else if !guided && !UserDefaults.standard.bool(forKey:"welcomed") {
-            UserDefaults.standard.set(true,forKey:"welcomed")
-            DispatchQueue.main.async { self.item.button?.performClick(nil) }
-        }
+        _ = startRelease() // Release: updates, voice files, first-run Setup Guide (AppRelease.swift)
+        // The Setup Guide replaced 0.4's first-launch menu: the menu never opens by itself, so a
+        // login or an update relaunch stays quiet (Neon 4 #4).
+        if CommandLine.arguments.contains("--settings") {openPreferences()}
     }
 
     var routeObserverOK = false
@@ -167,17 +183,27 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         always.annotate(&state)
         if display.service != state {display.service = state}
-        let value = speech.paused ? 3 : speech.playing ? 2 : controls.automatic ? 1 : 0
+        // An update that is ready or available adds a dot (U15); playing and paused show none.
+        let update = Updates.shared.model.phase.showsUpdate
+        let value = (speech.paused ? 3 : speech.playing ? 2 : controls.automatic ? 1 : 0) + (update ? 4 : 0)
         if lastIconState != value {
             lastIconState = value
             if speech.paused || speech.playing {
                 item.button?.image = NSImage(systemSymbolName:speech.paused ? "pause.circle.fill" : "speaker.wave.3.fill",accessibilityDescription:"Skydive Voice")
             } else {
-                item.button?.image = controls.automatic ? VoiceIcon.filled : VoiceIcon.outline
+                item.button?.image = VoiceIcon.icon(filled:controls.automatic,badge:update)
             }
         }
-        let tip = "Skydive Voice · \(captureStatus) · \(speech.status)"
+        // VoiceOver hears the mode too (manual and off look alike), what plays and an update.
+        let label = StatusItemLabel.text(mode:mode,playing:speech.playing,paused:speech.paused,update:update)
+        if lastLabel != label {item.button?.setAccessibilityLabel(label);lastLabel = label}
+        let tip = "Skydive Voice · \(captureStatus) · \(speech.status)" + UpdateCopy.tooltip(Updates.shared.model.phase)
         if lastTip != tip {item.button?.toolTip = tip;lastTip = tip}
+        // Speech, Skydive, the call guard and monitoring all end here: an update waiting for
+        // the safe moment looks again (one comparison when nothing waits, U13).
+        Updates.shared.model.reevaluateSoon()
+        // Update complete waits for an answer to end (one comparison when nothing waits).
+        Updates.shared.complete.showIfFree()
     }
     @discardableResult
     func row(_ title:String,_ action: Selector? = nil, enabled: Bool = true) -> NSMenuItem {
@@ -187,7 +213,21 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return r
     }
     func menuWillOpen(_ menu:NSMenu) { tracking = true }
-    func menuDidClose(_ menu:NSMenu) { tracking = false }
+    func menuDidClose(_ menu:NSMenu) {
+        tracking = false
+        // After the menu's own action runs (a click on the update row, Quit).
+        DispatchQueue.main.async { Updates.shared.model.reevaluate() }
+    }
+    /// The teal update row reads poorly on the selection color: plain while highlighted (R10).
+    func menu(_ menu:NSMenu,willHighlight item:NSMenuItem?) {
+        let model = Updates.shared.model
+        for row in menu.items where row.representedObject as? String == Self.updateRow {
+            guard model.phase.showsUpdate && !model.clickPending else {continue}
+            let highlighted = row === item
+            row.attributedTitle = highlighted ? nil : updateTitle(row.title)
+            row.image = Self.updateImage(teal:!highlighted)
+        }
+    }
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.autoenablesItems = false
         menu.removeAllItems()
@@ -247,7 +287,8 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
         row("Not hearing replies?",#selector(openHelp))
         row("Copy Skydive instructions",#selector(copyInstructions))
         if captureStatus == CaptureIssue.denied.rawValue || !CGPreflightScreenCaptureAccess() { row("Screen Recording settings…",#selector(settings)) }
-        row("Check for Updates…",#selector(checkForUpdates),enabled:Updates.shared.canCheck)
+        addWhatsNewRow() // Release: What’s new in 1.0.2… after an update, until opened (AppRelease.swift)
+        addUpdateRow() // Release: Check for Updates… or a teal Update to 1.0.2… (AppRelease.swift)
         menu.addItem(.separator())
         row("Quit Skydive Voice",#selector(quit))
     }
@@ -367,11 +408,25 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
         manageTimer()
         icon()
     }
-    @objc func quit() {NSApp.terminate(nil)}
+    @objc func quit() {
+        Updates.shared.model.quit() // Quit always wins: no update install starts from now on (U11)
+        NSApp.terminate(nil)
+    }
+    /// Termination the updater started runs its gate once more (M0 item 14); every other quit
+    /// goes ahead.
+    func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
+        guard !moveGate else {return .terminateNow}
+        // Logout, restart and shutdown are never cancelled, whenever macOS's notice arrives (Neon 5 #1).
+        if SystemQuit.current() {Updates.shared.model.powerOff()}
+        return Updates.shared.model.shouldTerminate() ? .terminateNow : .terminateCancel
+    }
     // Monitoring stops first, so nothing new is recorded; then queued history work (a Clear
     // all, the last answer, an edit) finishes and the database closes before the app exits.
     func applicationWillTerminate(_ notification: Notification) {
+        // A copy opened while this one tears down waits for it instead of stepping aside.
+        SingleInstance.quitting()
         guard !moveGate else {return}
+        Updates.shared.model.willTerminate()
         disable()
         always.prepareForTermination()
     }
@@ -436,7 +491,10 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
                   !automatic || self.always.automaticAllowed(),
                   preview || (self.controls.enabled && CGPreflightScreenCaptureAccess() && self.pid != nil && self.pid == Identity.sky()) else {return false}
             if !self.controls.valid(ticket,since:first ? start : nil,at:now()) {
-                if first && automatic && self.controls.automatic {self.lateReply = true}
+                if first && automatic && self.controls.automatic {
+                    self.lateReply = true
+                    if !preview {self.always.skipped(.late,record:entry,recent:self.gate.recent.first(where:{sameNote($0.0,text)})?.1)}
+                }
                 return false
             }
             return true
@@ -469,6 +527,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pid = current
         // Overlay hidden: only the metadata probe runs. No capture, no timer.
         guard always.scanning else {
+            if scan != nil {generation &+= 1;source = OverlaySource()} // a scan still unwinding keeps its own source
             scan?.cancel()
             scan = nil
             captureStatus = always.process == nil ? "Cannot verify Skydive" : CaptureIssue.noWindow.rawValue
@@ -485,16 +544,21 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func startScan(_ current:pid_t) {
         let id = generation
+        scanToken &+= 1
+        let token = scanToken
         scanStarted = now()
         scan = Task { @MainActor [weak self] in
             guard let self else {return}
-            defer {self.scan = nil}
+            defer {if self.scanToken == token {self.scan = nil}}
             let began = now()
             var interval = 0.4
             do {
-                let frame = try await self.source.scan(pid:current,requireRecognition:self.gate.needsRecognition)
+                let frame = try await self.source.scan(pid:current,requireRecognition:self.gate.needsRecognition,
+                                                     noteWindows:self.gate.noteWindows)
                 guard !Task.isCancelled, self.generation == id, self.controls.enabled, self.pid == current,
                       Identity.sky() == current, CGPreflightScreenCaptureAccess() else {return}
+                // A verified overlay frame: Skydive is in use (the update gate's quiet period, U10).
+                self.always.overlaySeen(pid:current)
                 // First verified overlay while watching: arm from a silent baseline and rescan.
                 if self.always.overlayVerified() {
                     DispatchQueue.main.async { [weak self] in self?.tick() }
@@ -509,6 +573,8 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // What this read proves is on screen, for notes shared with Try it (FINAL-03).
                 self.always.overlayObserved(self.gate.shown,at:began)
                 let entry = self.recordAccepted(frame,newRecent:self.gate.recent.first?.1 != last,spoken:text)
+                // Unmarked or refused notes and baseline answers, for the pill and Help (LastNote).
+                self.always.noteRead(self.gate,record:entry,automatic:self.controls.automatic)
                 if self.gate.recent.first?.1 != last {
                     self.lateReply = false
                     if self.menu.items.contains(where:{$0.submenu != nil}) {
@@ -520,20 +586,32 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if !frame.unchanged { self.captureStatus = frame.replies.isEmpty
                     ? (frame.regionCount == 0 ? "Watching Skydive" : "Waiting for a marked reply")
                     : "Marked reply detected" }
+                let recent = self.gate.recent.first?.1
                 if let text, self.controls.automatic, !self.speech.paused {
-                    if !self.always.automaticAllowed() {
-                        // Recorded and in Recent answers, but not spoken (call, output or suspension).
-                    } else if self.controls.allowAuto(at:now()) {
+                    if let reason = self.always.automaticBlock() {
+                        // Recorded and in Recent answers, but not spoken (call or output): say why.
+                        self.always.skipped(reason,record:entry,recent:recent)
+                    } else if !self.always.automaticAllowed() {
+                        // Locked or asleep: nothing is read then anyway.
+                    } else if self.controls.allowAuto(at:now(),headphones:self.always.output()?.isPrivate == true) {
                         self.panel.preferredScreen = OverlayProbe.screen(for:frame.origins[text] ?? Set(frame.ids))
                         // Try it may already be playing, or have played, this very note (INS-08).
                         _ = self.always.speakShared(text,record:entry,from:.monitoring) {
                             self.speak(text,automatic:true,observed:began,entry:entry)
                         }
                     } else {
+                        // The echo guard: paused for a minute, with Resume on the pill (Opus F4).
                         self.speech.stop()
                         self.message = "Frequent replies. Auto paused"
-                        self.always.echoPaused()
+                        self.always.skipped(.echo,record:entry,recent:recent)
                     }
+                } else if text != nil, self.controls.enabled, !self.controls.automatic {
+                    // Automatic replies wanted but waiting for an OK on this output, or off by choice.
+                    if self.always.prompt != nil {self.always.skipped(.heldForOutput,record:entry,recent:recent)}
+                    else {self.always.answerFound()}
+                }
+                if self.message == "Frequent replies. Auto paused", !self.controls.echoPaused(at:now()) {
+                    self.message = self.controls.automatic ? "Automatic replies on" : ""
                 }
             } catch {
                 guard !Task.isCancelled, self.generation == id else {return}
@@ -569,6 +647,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 if CommandLine.arguments.contains("--smoke-test") {exit(releaseSmokeTest())} // Release: scripts/release.sh
+if CommandLine.arguments.contains("--rehearsal-seed-history") {exit(rehearsalSeedHistory())} // Rehearsal builds only
 if CommandLine.arguments.contains(where:{["--login-status","--login-register","--login-unregister"].contains($0)}) {
     exit(rehearsalLogin(CommandLine.arguments)) // Rehearsal builds only: scripts/rehearse-update.sh
 }

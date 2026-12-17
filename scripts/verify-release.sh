@@ -4,7 +4,8 @@
 # checks it against dist/VERSION/release.json and SUPublicEDKey:
 #   - appcast.xml via releases/latest (the feed URL in the app): HTTP 200, exactly the signed
 #     appcast release.sh made (size and SHA-256 from release.json), signed feed valid, version,
-#     build, minimum system, enclosure URL, length and EdDSA signature as released
+#     build, minimum system, enclosure URL, length, EdDSA signature and the critical flag
+#     (<sparkle:criticalUpdate/> exactly when release.json says "critical": true) as released
 #   - the versioned DMG and the stable Skydive-Voice.dmg: HTTP 200, expected size and SHA-256,
 #     the enclosure signature verifies, the DMG is stapled and Gatekeeper accepts it
 set -euo pipefail
@@ -35,25 +36,9 @@ feed_signature=$(sed -n 's/^edSignature: \(.*\)$/\1/p' "$work/appcast.xml")
 [[ -n "$feed_length" && -n "$feed_signature" ]] || fail "the feed is not signed"
 head -c "$feed_length" "$work/appcast.xml" > "$work/feed-signed.xml"
 xcrun swift scripts/edsig.swift "$work/feed-signed.xml" "$feed_signature" "$key" >/dev/null || fail "the feed signature is wrong"
-python3 - "$work/feed-signed.xml" "$version" "$build" "$url" "$length" "$signature" <<'EOF' || fail "the feed does not describe this release"
-import sys, xml.etree.ElementTree as ET
-path, version, build, url, length, signature = sys.argv[1:]
-S = '{http://www.andymatuschak.org/xml-namespaces/sparkle}'
-item = ET.parse(path).getroot().find('channel/item')
-enclosure = item.find('enclosure')
-checks = {
-    'version': (item.findtext(S + 'version'), build),
-    'shortVersionString': (item.findtext(S + 'shortVersionString'), version),
-    'minimumSystemVersion': (item.findtext(S + 'minimumSystemVersion'), '26.0'),
-    'enclosure url': (enclosure.get('url'), url),
-    'enclosure length': (enclosure.get('length'), length),
-    'edSignature': (enclosure.get(S + 'edSignature'), signature),
-}
-bad = {k: v for k, v in checks.items() if v[0] != v[1]}
-for k, (got, want) in bad.items(): print(f'{k}: {got!r} != {want!r}', file=sys.stderr)
-sys.exit(1 if bad else 0)
-EOF
-echo "ok appcast.xml (latest): signed, version $version ($build), enclosure $url"
+python3 scripts/check-feed-item.py "$work/feed-signed.xml" "$manifest" || fail "the feed does not describe this release"
+critical=$(python3 -c 'import json,sys; print("critical" if json.load(open(sys.argv[1])).get("critical") else "not critical")' "$manifest")
+echo "ok appcast.xml (latest): signed, version $version ($build), $critical, enclosure $url"
 
 for asset in "$url" "https://github.com/$repo/releases/latest/download/Skydive-Voice.dmg"; do
   get "$asset" "$work/asset.dmg"

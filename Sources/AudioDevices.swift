@@ -18,21 +18,21 @@ enum OutputIdentity {
     }
 }
 
-// Call guard. Another app capturing microphone input (a call, a recording)
-// pauses automatic speech. Event driven: Core Audio property listeners on the
-// process list and on each process's IsRunningInput flag, installed only while
-// live monitoring (or the Setup Guide's Try it) runs. Skydive uses the mic while it
-// listens, so its verified process (and this app) is excluded; the caller decides what
-// counts as verified.
+// Call guard. A call app capturing microphone input pauses automatic speech; which apps
+// count is the caller's decision (CallApps, MicGuard.blocker). Event driven: Core Audio
+// property listeners on the process list and on each process's IsRunningInput flag,
+// installed only while live monitoring (or the Setup Guide's Try it) runs.
 // The snapshot is complete when the list listener is installed, the last list read
 // worked and every process has its listener and readable pid, bundle and input state.
-// The caller trusts "nobody else is capturing" only from a complete snapshot. A capturing
-// entry it could read always counts, complete or not, so one unreadable process never
-// hides a known call; anything it could not read falls back to the conservative check
-// (any running input device pauses automatic speech), which the caller repeats while
+// The caller trusts "no call" only from a complete snapshot or a fresh one-time read
+// (ProcessAPI.entries), and reads afresh before it trusts an incomplete snapshot. A process whose
+// input state cannot be read leaves the snapshot, so no stale "capturing" entry outlives a call.
+// When nothing fresh can be read, a capturing entry it could read still counts, so one
+// unreadable process never hides a known call; the caller repeats its check while
 // automatic audio is queued or playing (AlwaysOn, INS-03).
-// A listener that could not be installed and a list or process that could not be read are
-// tried again a few times with growing delays while the guard is active (INS-03); a
+// A list listener that could not be installed is tried again while the guard is active,
+// with growing delays and then at the last delay for as long as it listens (Neon audio 6);
+// a list or process that could not be read is tried again a few times (INS-03); a
 // process that left the list leaves the snapshot with it, whether or not its listener
 // was ever installed (INS-04).
 final class InputActivity {
@@ -61,17 +61,6 @@ final class InputActivity {
         /// Daemons and command-line tools have no bundle identifier: empty, not a failure.
         var bundle:(AudioObjectID)->String
     }
-    // Pure filter, shared with tests. Apps the person allowed (by bundle
-    // identifier) never count, so a recorder like OBS can stay open. `trusted` names
-    // processes verified as Skydive by code signature; a bundle identifier alone never
-    // exempts anything, and an empty one never matches the allowed list.
-    static func other(_ entries:[Entry],excluding pids:Set<pid_t>,allowed:Set<String> = [],
-                      trusted:(Entry)->Bool = {_ in false})->Entry? {
-        entries.first { entry in
-            entry.capturing && !pids.contains(entry.pid) && entry.pid != getpid()
-                && (entry.bundle.isEmpty || !allowed.contains(entry.bundle)) && !trusted(entry)
-        }
-    }
     // Whether a snapshot can be trusted to be complete.
     static func complete(installed:Bool,listRead:Bool,failures:Int)->Bool {installed && listRead && failures == 0}
 
@@ -80,6 +69,9 @@ final class InputActivity {
     /// Waits before each new attempt after a failure; the attempts start over once a
     /// snapshot is complete. After the last one, the next process-list change tries again.
     private let retryDelays:[Double]
+    /// After the growing delays, how often a list listener that could not be installed is tried
+    /// again while the guard listens.
+    private let keepTrying:Double
     private let lock = NSLock()
     private var snapshot:[Entry] = []
     private var table:[AudioObjectID:Entry] = [:]          // queue only
@@ -89,6 +81,7 @@ final class InputActivity {
     private var retry:DispatchWorkItem?                    // queue only
     private var attempts = 0                               // queue only
     private(set) var active = false
+    private var listening = false             // guarded by lock: `active`, for the queue
     private var installed = false             // guarded by lock
     private var listRead = false              // guarded by lock
     private var failures = 0                  // guarded by lock
@@ -103,9 +96,10 @@ final class InputActivity {
             installed ? Snapshot(entries:snapshot,complete:Self.complete(installed:installed,listRead:listRead,failures:failures)) : nil
         }
     }
-    init(api:ProcessAPI = .coreAudio,retryDelays:[Double] = [0.5,1,2,4,8,15]) {
+    init(api:ProcessAPI = .coreAudio,retryDelays:[Double] = [0.5,1,2,4,8,15],keepTrying:Double = 30) {
         self.api = api
         self.retryDelays = retryDelays
+        self.keepTrying = keepTrying
     }
     deinit {
         // Listeners must not outlive the object (tests drop these while active). Their
@@ -117,6 +111,7 @@ final class InputActivity {
     func start() {
         guard !active else {return}
         active = true
+        lock.withLock {listening = true}
         #if TESTING
         if offline {return}
         #endif
@@ -127,6 +122,7 @@ final class InputActivity {
     func stop() {
         guard active else {return}
         active = false
+        lock.withLock {listening = false}
         #if TESTING
         if offline {lock.withLock {installed = false;listRead = false;failures = 0;snapshot = []};return}
         #endif
@@ -138,12 +134,14 @@ final class InputActivity {
     #endif
 
     private func install() {
-        guard listListener == nil else {return}
+        guard listListener == nil, lock.withLock({listening}) else {return}
         let block:AudioObjectPropertyListenerBlock = { [weak self] _,_ in self?.refreshList() }
         guard api.addListListener(queue,block) else {
             // No process-list notifications: try again soon; until then the caller's
-            // conservative check covers automatic audio.
-            scheduleRetry()
+            // conservative check covers automatic audio. Without the list listener no later
+            // event could ever restart the attempts, so after the growing delays it keeps
+            // trying at the last one while the guard listens (Neon audio 6).
+            scheduleRetry(forever:true)
             return
         }
         listListener = block
@@ -164,10 +162,11 @@ final class InputActivity {
         lock.withLock {installed = false;listRead = false;failures = 0;snapshot = []}
         if notify {publish(force:true)}
     }
-    // One retry at a time, at most retryDelays.count in a row (queue only).
-    private func scheduleRetry() {
-        guard retry == nil, attempts < retryDelays.count else {return}
-        let delay = retryDelays[attempts]
+    // One retry at a time, at most retryDelays.count in a row (queue only); `forever` keeps
+    // going every `keepTrying` seconds after that.
+    private func scheduleRetry(forever:Bool = false) {
+        guard retry == nil, lock.withLock({listening}), !retryDelays.isEmpty, attempts < retryDelays.count || forever else {return}
+        let delay = attempts < retryDelays.count ? retryDelays[attempts] : keepTrying
         attempts += 1
         let work = DispatchWorkItem { [weak self] in
             guard let self else {return}
@@ -216,6 +215,10 @@ final class InputActivity {
         // A callback for a process that already left the list.
         guard known.contains(object) else {return}
         guard let capturing = api.capturing(object) else {
+            // Its last state is no longer known: a "capturing" entry kept from before would keep an
+            // ended call pausing speech (round 3 verification, Astra). The snapshot is incomplete
+            // now, so the caller reads every process again.
+            table[object] = nil
             failed.insert(object)
             if publishing {publish(force:true);scheduleRetry()}
             return
@@ -247,7 +250,9 @@ final class InputActivity {
             failures = broken
             return wasBroken != broken || Set(old.map {"\($0.object):\($0.capturing)"}) != Set(list.map {"\($0.object):\($0.capturing)"})
         }
-        if differs || force {DispatchQueue.main.async {self.changed()}}
+        // Delivered only while the guard still listens: a Core Audio event queued before stop()
+        // is not a fresh blocker (Neon audio 6).
+        if differs || force {DispatchQueue.main.async { [weak self] in if let self, self.active {self.changed()} }}
     }
     #if TESTING
     func flush() {queue.sync {}}
@@ -262,6 +267,34 @@ final class InputActivity {
         }
     }
     #endif
+}
+
+extension InputActivity.ProcessAPI {
+    /// One read of every process that is capturing input right now, without listeners (the call
+    /// guard, while its listeners' snapshot is missing or incomplete), or nil when the list or any
+    /// process could not be read.
+    func entries()->[InputActivity.Entry]? {
+        guard let objects = processes() else {return nil}
+        var found:[InputActivity.Entry] = []
+        for object in objects where object != kAudioObjectUnknown {
+            guard let running = capturing(object) else {return nil}
+            guard running else {continue}
+            guard let id = pid(object), id > 0 else {return nil}
+            found.append(InputActivity.Entry(object:object,pid:id,bundle:bundle(object),capturing:true))
+        }
+        return found
+    }
+    /// One read of every process's input state, without listeners (MicGuard.inUseNow): the pids
+    /// capturing input, or nil when the list or any process could not be read.
+    func capturingPids()->[pid_t]? {
+        guard let objects = processes() else {return nil}
+        var pids:[pid_t] = []
+        for object in objects {
+            guard let running = capturing(object), let id = pid(object) else {return nil}
+            if running {pids.append(id)}
+        }
+        return pids
+    }
 }
 
 extension InputActivity.ProcessAPI {
